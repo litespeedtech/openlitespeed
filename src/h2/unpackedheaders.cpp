@@ -1758,6 +1758,8 @@ lsxpack_header_t *UpkdHdrBuilder::prepareDecode(lsxpack_header_t *hdr,
     {
         assert(working == NULL);
         hdr = working = headers->m_lsxpack.newObj();
+        if (!hdr)
+            return NULL;
         lsxpack_header_prepare_decode(hdr, headers->m_buf->begin(),
             headers->m_buf->size(), headers->m_buf->available() - 2);
     }

@@ -556,13 +556,13 @@ static void parseAcceptEncoding(const char *value, int valueLen,
         const char *itemEnd = (const char *)memchr(value, ',', end - value);
         if (itemEnd == NULL)
             itemEnd = end;
-        while (value < itemEnd && (*value == ' ' || *value == '\t'))
-            ++value;
         const char *codingEnd = (const char *)memchr(value, ';',
                                                          itemEnd - value);
         const char *quality = codingEnd;
         if (codingEnd == NULL)
             codingEnd = itemEnd;
+        while (value < codingEnd && (*value == ' ' || *value == '\t'))
+            ++value;
         while (codingEnd > value
                && (codingEnd[-1] == ' ' || codingEnd[-1] == '\t'))
             --codingEnd;
