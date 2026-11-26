@@ -35,6 +35,8 @@ class ExtConn : public EdStream, public IConnection
     char            m_iToClose;
     char            m_iInProcess;
     char            m_iCPState;
+    char            m_iReused;      //current request went out on a pooled connection
+    char            m_iRespStarted; //a backend byte was read for the current request
     time_t          m_tmLastAccess;
     int             m_iReqProcessed;
     ExtWorker      *m_pWorker;
@@ -43,12 +45,16 @@ class ExtConn : public EdStream, public IConnection
 protected:
     int connError(int error);
     int connectEx(Multiplexer *pMplx);
+    void markRespStarted()          {   m_iRespStarted = 1;     }
 
     virtual int doRead() = 0;
     virtual int doError(int err) = 0;
     virtual int doWrite() = 0;
     virtual int addRequest(ExtRequest *pReq) = 0;
     virtual int connect(Multiplexer *pMplx);
+    //True when the backend always writes to a new connection before it
+    //runs a request on it, so silence proves the request never ran.
+    virtual bool writesBeforeRunning() const   {   return false;   }
 public:
     virtual int removeRequest(ExtRequest *pReq) = 0;
     enum
@@ -107,6 +113,10 @@ public:
     int  markToClose();
 
     int  reconnect();
+
+    int  read(char *pBuf, int size);
+    int  readv(struct iovec *vector, int count);
+    bool isClosedBeforeResponse(int error) const;
 
     int  getReqProcessed() const    {   return m_iReqProcessed; }
     void incReqProcessed()          {   ++m_iReqProcessed;      }

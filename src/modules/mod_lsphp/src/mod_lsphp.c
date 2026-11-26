@@ -1595,7 +1595,7 @@ static int no_php(const lsi_session_t *session, int no_end_resp) {
         LSM_ERR((&MNAME), session, "script file name expected but not found\n");
         return(LSI_ERROR);
     }
-    fd = open(script, O_RDONLY);
+    fd = open(script, O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
         LSM_ERR((&MNAME), session, "Error %s opening script: %s\n", strerror(errno), script);
         return(LSI_ERROR);

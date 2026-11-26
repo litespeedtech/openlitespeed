@@ -47,7 +47,7 @@ class ConfigRootLifecycle
         if ($type == DInfo::CT_VH || $type == DInfo::CT_TP) {
             $loc = ($type == DInfo::CT_VH) ? 'context' : 'virtualHostConfig:context';
             ConfigTreeNormalizer::normalizeContextCharsets($root, $loc);
-            // <type> is required in LSWS XML contexts; never strip it here.
+            // <type> is required in XML config contexts; never strip it here.
             ConfigTreeNormalizer::ensureXmlContextType($root, $loc);
 
             $realmLoc = ($type == DInfo::CT_VH) ? 'realm' : 'virtualHostConfig:realm';

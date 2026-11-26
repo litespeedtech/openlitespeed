@@ -28,6 +28,7 @@
 #include "socket/gsockaddr.h"
 #include "sslpp/sslcontext.h"
 #include "util/autobuf.h"
+#include "util/ni_fio.h"
 #include "util/xmlnode.h"
 
 #include <dirent.h>
@@ -1087,7 +1088,7 @@ bool UseAcme::acmeInstalled(char acmeDir[], char configDir[], int dirlen)
         return false;
     char serverFile[MAX_PATH_LEN];
     snprintf(serverFile, sizeof(serverFile), "%s/server.conf", configDir);
-    FILE *fp = fopen(serverFile, "r");
+    FILE *fp = nio_fopen_for_read(serverFile);
     if (!fp)
     {
         LS_DBG("[ACME] Cert server file %s: %s\n", serverFile, strerror(errno));
@@ -1530,7 +1531,7 @@ FILE *UseAcme::openConfFile(char *configDir, const char *domain, char *confFile)
     snprintf(confFile, MAX_PATH_LEN, "%s/%s.conf", 
              getDomainDirName(configDir, domain, domainDir, sizeof(domainDir)),
              getFileDomain(domain));
-    FILE *fp = fopen(confFile, "r");
+    FILE *fp = nio_fopen_for_read(confFile);
     if (!fp)
         LS_ERROR("[ACME] Error opening domain configuration file: %s, %s\n", confFile, strerror(errno));
     return fp;
@@ -1583,7 +1584,7 @@ bool UseAcme::writeAlt(const char *confFile, const char *alts)
     LS_DBG("[ACME] New Le_Alt string: %s\n", alts);
     char line[MAX_PATH_LEN], confFile2[MAX_PATH_LEN];
     snprintf(confFile2, sizeof(confFile2), "%s.new", confFile);
-    FILE *fpread = fopen(confFile, "r"), *fpwrite = NULL;
+    FILE *fpread = nio_fopen_for_read(confFile), *fpwrite = NULL;
     struct stat st;
     int copying = 0;
     if (!fpread)

@@ -29,6 +29,7 @@
 
 H2StreamBase::H2StreamBase()
     : m_bufRcvd(0)
+    , m_peerResetCounted(false)
 {
     LS_ZERO_FILL(m_pH2Conn, m_iWindowIn);
 }
@@ -44,6 +45,7 @@ void H2StreamBase::reset()
 {
     m_bufRcvd.clear();
     LS_ZERO_FILL(m_pH2Conn, m_iWindowIn);
+    m_peerResetCounted = false;
 }
 
 
@@ -271,7 +273,8 @@ int H2StreamBase::shutdown()
 void H2StreamBase::markShutdown()
 {
     setState(HIOS_SHUTDOWN);
-    m_pH2Conn->incShutdownStream();
+    if (!isPeerResetCounted())
+        m_pH2Conn->incShutdownStream();
     if (!next())
     {
         setPriority(0);
@@ -287,7 +290,7 @@ void H2StreamBase::closeEx()
     onClose();
     if (getState() < HIOS_SHUTDOWN)
         shutdownWrite();
-    if (getState() == HIOS_SHUTDOWN)
+    if (getState() == HIOS_SHUTDOWN && !isPeerResetCounted())
         m_pH2Conn->decShutdownStream();
     setState(HIOS_DISCONNECTED);
     setFlag(HIO_FLAG_WANT_WRITE, 0);
@@ -301,7 +304,7 @@ void H2StreamBase::abort()
     onAbort();
     if (getState() < HIOS_SHUTDOWN)
         m_pH2Conn->sendRstFrame(getStreamID(), H2_ERROR_CANCEL);
-    if (getState() == HIOS_SHUTDOWN)
+    if (getState() == HIOS_SHUTDOWN && !isPeerResetCounted())
         m_pH2Conn->decShutdownStream();
     setState(HIOS_DISCONNECTED);
     setFlag(HIO_FLAG_WANT_WRITE, 0);
@@ -538,15 +541,13 @@ int H2StreamBase::dataSent(int ret)
 
 int H2StreamBase::adjWindowOut(int32_t n)
 {
-    m_iWindowOut += n;
+    int64_t window = (int64_t)m_iWindowOut + n;
+    if (window > H2_FCW_MAX_SIZE || window < INT32_MIN)
+        return LS_FAIL;
+    m_iWindowOut = window;
     LS_DBG_L(this, "stream WINDOW_UPDATE: %d, window size: %d.",
                 n, m_iWindowOut);
-    if (m_iWindowOut < 0)
-    {
-        //window overflow
-        return LS_FAIL;
-    }
-    else
+    if (m_iWindowOut > 0)
     {
         setFlag(HIO_FLAG_PAUSE_WRITE, 0);
         if (isWantWrite())

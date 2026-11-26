@@ -28,6 +28,17 @@
 LsIouringReq::LsIouringReq(AioReqEventHandler *aioReqEventHandler, int fd)
     : LsAioReq(aioReqEventHandler, fd)
 {
+    // Read-only opens use O_NONBLOCK to avoid blocking on FIFOs.  Some
+    // io_uring kernels fail page-cache misses with -EAGAIN instead of
+    // retrying when the file is O_NONBLOCK, so clear it before the first
+    // read, whatever its offset (range requests do not start at 0).
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags != -1 && (flags & O_NONBLOCK))
+    {
+        int rc = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        LS_DBG(getLogSession(), "Iouring fd %d non-blocking is on, turn it "
+               "off, rc: %d", fd, rc);
+    }
 }
 
 
@@ -40,16 +51,6 @@ int LsIouringReq::postRead(struct iovec *iov, int iovcnt, off_t pos)
 {
     int err;
     setPos(pos);
-    if (pos == 0)
-    {
-        int flags = fcntl(getfd(), F_GETFL, 0);
-        LS_DBG(getLogSession(), "First submit for fd %d, flags %d", getfd(), flags);
-        if (flags & O_NONBLOCK)
-        {
-            LS_DBG(getLogSession(), "Non-blocking is on, turn it off, rc: %d",
-                   fcntl(getfd(), F_SETFL, flags & ~O_NONBLOCK));
-        }
-    }
     if (error())
     {
         LS_DBG(getLogSession(), "iouring In error, do no more submits");

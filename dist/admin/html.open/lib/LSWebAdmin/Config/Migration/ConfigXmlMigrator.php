@@ -90,7 +90,7 @@ class ConfigXmlMigrator
     }
 
     /**
-     * OLS-only context handler types have no LSWS XML equivalent; the
+     * Module context handler types have no XML config equivalent; the
      * converted entry is written as-is but will not work after migration.
      */
     private static function warnUnsupportedXmlContextTypes($root, $location, $confPath)

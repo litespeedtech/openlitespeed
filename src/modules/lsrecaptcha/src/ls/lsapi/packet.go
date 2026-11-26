@@ -231,6 +231,25 @@ func validOffAndLen(m, o, l int32) bool {
 	return (m < o+l)
 }
 
+func parseRequestBodyLength(wireLength int32, contentLength string) (int64, error) {
+	if wireLength >= 0 {
+		return int64(wireLength), nil
+	}
+	if wireLength != -2 || contentLength == "" {
+		return 0, errors.New("lsapi: request body length is unknown")
+	}
+	for i := 0; i < len(contentLength); i++ {
+		if contentLength[i] < '0' || contentLength[i] > '9' {
+			return 0, errors.New("lsapi: invalid Content-Length")
+		}
+	}
+	length, err := strconv.ParseUint(contentLength, 10, 63)
+	if err != nil {
+		return 0, errors.New("lsapi: invalid Content-Length")
+	}
+	return int64(length), nil
+}
+
 func (self *packet) handleNewRequest(http_req *http.Request) (*http.Request, error) {
 
 	var packetEndian binary.ByteOrder
@@ -338,18 +357,12 @@ func (self *packet) handleNewRequest(http_req *http.Request) (*http.Request, err
 		}
 	}
 
-	{
-		if self.reqHeader.reqBodyLen == -2 {
-			length := http_req.Header.Get("Content-Length")
-			if len_int64, err := strconv.ParseInt(length, 0, 64); err == nil {
-				http_req.ContentLength = len_int64
-			} else {
-				http_req.ContentLength = -1
-			}
-		} else {
-			http_req.ContentLength = int64(self.reqHeader.reqBodyLen)
-		}
+	contentLength, err := parseRequestBodyLength(self.reqHeader.reqBodyLen,
+		http_req.Header.Get("Content-Length"))
+	if err != nil {
+		return nil, err
 	}
+	http_req.ContentLength = contentLength
 
 	// Unknown headers
 	{

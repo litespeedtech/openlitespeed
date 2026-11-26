@@ -56,6 +56,9 @@ func (self *worker) Read(p []byte) (int, error) {
 	} else if self.bodyLeft <= 0 {
 		return 0, io.EOF
 	}
+	if int64(len(p)) > self.bodyLeft {
+		p = p[:int(self.bodyLeft)]
+	}
 
 	off := 0
 
@@ -71,6 +74,15 @@ func (self *worker) Read(p []byte) (int, error) {
 	bytesRead, err := self.conn.Read(p[off:])
 	self.bodyLeft -= int64(bytesRead)
 	return off + bytesRead, err
+}
+
+func (self *worker) canReuseConnection() bool {
+	// LSAPI has no request-body terminator. Reuse is safe only when the
+	// complete unread remainder is already buffered and can be discarded.
+	if self.bodyLeft < 0 || self.p.consumedLen < 0 || self.p.readLen < self.p.consumedLen {
+		return false
+	}
+	return self.bodyLeft == int64(self.p.readLen-self.p.consumedLen)
 }
 
 func (self *worker) getRequest() (*http.Request, error) {
@@ -112,7 +124,8 @@ func (self *worker) serve() {
 			return
 		}
 		Debugf("serve request, worker: %p\n", self)
-		if err := self.serveRequest(http_req); err != nil {
+		reuse, err := self.serveRequest(http_req)
+		if err != nil || !reuse {
 			return
 		}
 
@@ -120,9 +133,17 @@ func (self *worker) serve() {
 	Debugf("Exit serve, worker: %p\n", self)
 }
 
-func (self *worker) serveRequest(http_req *http.Request) error {
+func (self *worker) serveRequest(http_req *http.Request) (bool, error) {
 	self.handler.ServeHTTP(self.resp, http_req)
-	self.resp.finish()
+	reuse := self.canReuseConnection()
+	if err := self.resp.finish(); err != nil {
+		return false, err
+	}
+	if !reuse {
+		if err := sendPacketHeader(self.conn, lsapiConnClose); err != nil {
+			return false, err
+		}
+	}
 
-	return nil
+	return reuse, nil
 }

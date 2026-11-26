@@ -115,8 +115,8 @@ class ConfigTreeNormalizer
     {
         $contexts = self::normalizeChildren($root->GetChildren($location));
         foreach ($contexts as $context) {
-            // Plain conf omits the default static type; LSWS XML spells it
-            // "NULL" while OLS uses "null" internally, so match either case.
+            // Plain conf omits the default static type; XML config spells it
+            // "NULL" while plain conf may use "null", so match either case.
             $type = $context->GetChildVal('type');
             if ($type !== null && strcasecmp($type, 'null') === 0) {
                 $context->RemoveChild('type');
@@ -128,7 +128,7 @@ class ConfigTreeNormalizer
     {
         $contexts = self::normalizeChildren($root->GetChildren($location));
         foreach ($contexts as $context) {
-            // <type> is a required field in LSWS XML context entries, with the
+            // <type> is a required field in XML config context entries, with the
             // default static type spelled "NULL".
             $type = $context->GetChildVal('type');
             if ($type === null || $type === '') {

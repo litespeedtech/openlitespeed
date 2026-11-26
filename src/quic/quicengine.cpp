@@ -55,6 +55,11 @@ TDLinkQueue<QuicStream> QuicEngine::s_streamQueues[N_STREAM_Qs];
 
 unsigned QuicEngine::s_active_conns = 0;
 
+/* SETTINGS_MAX_FIELD_SECTION_SIZE is 64 KiB.  A request stream can contain
+ * one initial field section and one trailer section, so allow twice that
+ * amount across all decoded header sets queued for a stream.
+ */
+static const size_t MAX_QPACK_DECODED_SIZE_PER_STREAM = 2 * 64 * 1024;
 static int s_quic_tight_loop_count = 0;
 static int s_quic_previous_debug_level = 0;
 static int s_quic_default_level = 0;
@@ -126,8 +131,9 @@ int QuicEngine::getAltSvcVerStr(unsigned short port, char *alt_svc, size_t sz)
             ++alpn;
 
         /* Reverse the order, placing newer QUIC versions first */
-        for (alpn = alpn - 1; alpn >= begin_alpn; --alpn)
+        while (alpn != begin_alpn)
         {
+            --alpn;
             n = snprintf(alt_svc + off, sz - off,
                          "%s%s=\":%hu\"; ma=2592000", off ? ", " : "", *alpn, port);
             if (n < 0 || (size_t)n >= sz - off)
@@ -190,7 +196,8 @@ lsquic_conn_ctx_t *QuicEngine::onNewConn(void *stream_if_ctx,
 
     LS_DBG_H("QuicEngine::onNewConn (%p)\n", c);
 
-    if (0 != lsquic_conn_get_sockaddr(c, &pLocal, &pPeer))
+    if (0 != lsquic_conn_get_sockaddr(c, &pLocal, &pPeer)
+        || pLocal == NULL || pPeer == NULL)
     {
         LS_WARN("[QuicEngine::onNewConn] could not get socket addresses for "
                 "the new connection");
@@ -349,8 +356,13 @@ static void *createUnpackedHeaders(void *hsi_ctx, lsquic_stream_t *stream,
                                    int)
 {
     bool is_qpack = (stream != NULL);
+    lsquic_stream_ctx_t *stream_ctx = is_qpack
+                    ? lsquic_stream_get_ctx(stream) : NULL;
     UnpackedHeaders *hdrs = new UnpackedHeaders();
-    return new UpkdHdrBuilder(hdrs, is_qpack);
+    size_t *decoded_size = stream_ctx
+                           ? &stream_ctx->m_qpackDecodedSize : NULL;
+    return new UpkdHdrBuilder(hdrs, is_qpack, decoded_size,
+                             MAX_QPACK_DECODED_SIZE_PER_STREAM);
 }
 
 static int processUnpackedHeader(void *hdr_set, lsxpack_header_t *hdr)
@@ -382,6 +394,13 @@ static struct lsquic_hset_if s_quic_hpack_hdr_callback =
         (lsquic_hsi_flag)(LSQUIC_HSI_HTTP1X | LSQUIC_HSI_HASH_NAME | LSQUIC_HSI_HASH_NAMEVAL),
 };
 
+static lsquic_stream_ctx_t *rejectNewStream(lsquic_stream_t *stream)
+{
+    if (stream)
+        lsquic_stream_close(stream);
+    return NULL;
+}
+
 lsquic_stream_ctx_t *QuicEngine::onNewStream(void *stream_if_ctx,
                                              lsquic_stream_t *s)
 {
@@ -389,18 +408,36 @@ lsquic_stream_ctx_t *QuicEngine::onNewStream(void *stream_if_ctx,
     ClientInfo *pClientInfo;
     int token;
     lsquic_conn_t *c = lsquic_stream_conn(s);
-    lsquic_conn_get_sockaddr(c, &pLocal, &pPeer);
+    if (lsquic_conn_get_sockaddr(c, &pLocal, &pPeer) != 0
+        || pLocal == NULL || pPeer == NULL)
+    {
+        LS_WARN("[QuicEngine::onNewStream] missing connection addresses");
+        return rejectNewStream(s);
+    }
 
     LS_DBG_H("QuicEngine::onNewStream (%p)\n", s);
 
     pClientInfo = (ClientInfo *)lsquic_conn_get_ctx(c);
     if (!pClientInfo || pClientInfo->checkAccess())
+        return rejectNewStream(s);
+    if (pClientInfo->checkStreamLimit(1) == -1)
+    {
+        LS_INFO("[%s] [QuicEngine::onNewStream] Abort connection, HTTP3 "
+                "stream abuse detected.", pClientInfo->getAddrString());
+        lsquic_conn_abort(c);
         return NULL;
+    }
 
     QuicStream *pStream = new QuicStream();
     ConnInfo *pConnInfo = (ConnInfo *)pStream->getConnInfo();
     UdpListener *pUdpListener = (UdpListener *)lsquic_conn_get_peer_ctx(c,
-                                                                        pConnInfo->m_pServerAddrInfo->getAddr());
+                                                                        pLocal);
+    if (pUdpListener == NULL)
+    {
+        LS_WARN("[QuicEngine::onNewStream] missing UDP listener context");
+        delete pStream;
+        return rejectNewStream(s);
+    }
     pConnInfo->m_pCrypto = pStream;
     pConnInfo->m_pClientInfo = pClientInfo;
     if ((AF_INET6 == pLocal->sa_family) &&
@@ -409,13 +446,21 @@ lsquic_stream_ctx_t *QuicEngine::onNewStream(void *stream_if_ctx,
         char serverAddr[28] = {0};
         struct sockaddr *pAddr = (sockaddr *)serverAddr;
         pAddr->sa_family = AF_INET;
+        ((sockaddr_in *)pAddr)->sin_port =
+            ((const sockaddr_in6 *)pLocal)->sin6_port;
         memmove(&((sockaddr_in *)pAddr)->sin_addr.s_addr, &((char *)pLocal)[20], 4);
         pConnInfo->m_pServerAddrInfo = ServerAddrRegistry::getInstance().get(
-            pLocal, pUdpListener->getTcpPeer());
+            pAddr, pUdpListener->getTcpPeer());
     }
     else
         pConnInfo->m_pServerAddrInfo = ServerAddrRegistry::getInstance().get(
             pLocal, pUdpListener->getTcpPeer());
+    if (pConnInfo->m_pServerAddrInfo == NULL)
+    {
+        LS_WARN("[QuicEngine::onNewStream] local address is not registered");
+        delete pStream;
+        return rejectNewStream(s);
+    }
     pConnInfo->m_remotePort = GSockAddr::getPort(pPeer);
     // pStream->setConnInfo(getStream()->getConnInfo());
     pStream->init(s);
@@ -443,13 +488,19 @@ lsquic_stream_ctx_t *QuicEngine::onNewStream(void *stream_if_ctx,
 void QuicEngine::onStreamRead(lsquic_stream_t *s, lsquic_stream_ctx_t *h)
 {
     QuicStream *pStream = (QuicStream *)h;
-    pStream->onRead();
+    if (pStream)
+        pStream->onRead();
+    else if (s)
+        lsquic_stream_close(s);
 }
 
 void QuicEngine::onStreamWrite(lsquic_stream_t *s, lsquic_stream_ctx_t *h)
 {
     QuicStream *pStream = (QuicStream *)h;
-    pStream->onWrite();
+    if (pStream)
+        pStream->onWrite();
+    else if (s)
+        lsquic_stream_close(s);
 }
 
 void QuicEngine::onStreamClose(lsquic_stream_t *s, lsquic_stream_ctx_t *h)

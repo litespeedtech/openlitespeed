@@ -31,13 +31,18 @@ endif ()
 
 find_path(ZSTD_INCLUDE_DIR
     NAMES zstd.h
-    HINTS ${ZSTD_ROOT} ${PC_ZSTD_INCLUDEDIR} ${PC_ZSTD_INCLUDE_DIRS}
+    HINTS ${ZSTD_ROOT} ${PROJECT_SOURCE_DIR}/../third-party
+          ${PC_ZSTD_INCLUDEDIR} ${PC_ZSTD_INCLUDE_DIRS}
     PATH_SUFFIXES include
 )
 
+# Prefer the static library, as for the other bundled compression libs, so
+# the server binary does not pick up a libzstd.so runtime dependency from
+# the build host.
 find_library(ZSTD_LIBRARY
-    NAMES zstd libzstd zstd_static
-    HINTS ${ZSTD_ROOT} ${PC_ZSTD_LIBDIR} ${PC_ZSTD_LIBRARY_DIRS}
+    NAMES libzstd.a zstd_static zstd libzstd
+    HINTS ${ZSTD_ROOT} ${PROJECT_SOURCE_DIR}/../third-party
+          ${PC_ZSTD_LIBDIR} ${PC_ZSTD_LIBRARY_DIRS}
     PATH_SUFFIXES lib lib64
 )
 

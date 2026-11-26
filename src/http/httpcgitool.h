@@ -20,6 +20,7 @@
 
 
 class HttpResp;
+class HttpRespHeaders;
 class HttpReq;
 class HttpSession;
 class HttpExtConnector;
@@ -49,6 +50,7 @@ public:
                                   const char *pValue, int valLen);
     static int processExpires(HttpReq *pReq, HttpResp *pResp, const char *pValue);
     static int parseContentEncoding(const char *pValue, int valLen);
+    static int getContentEncoding(HttpRespHeaders &headers);
 
     static int processHeaderLine(HttpExtConnector *pExtConn,
                                  const char *pName, int nameLen,

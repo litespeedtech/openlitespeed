@@ -24,6 +24,7 @@
 #include <util/autobuf.h>
 #include <util/gpointerlist.h>
 #include <util/hashstringmap.h>
+#include <util/ni_fio.h>
 #include <log4cxx/logger.h>
 #include <log4cxx/logsession.h>
 #include <util/xmlnode.h>
@@ -1377,7 +1378,7 @@ void plainconf::loadConfFile(const char *path)
 #endif
         if (!pBuf)
         {
-            FILE *fp = fopen(path, "r");
+            FILE *fp = nio_fopen_for_read(path);
             if (fp == NULL)
             {
                 logToMem(LOG_LEVEL_ERR, "Cannot open configuration file: %s", path);

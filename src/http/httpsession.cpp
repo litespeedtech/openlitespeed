@@ -24,6 +24,7 @@
 #include <edio/lslinuxaioreq.h>
 #include <edio/lsposixaioreq.h>
 #include <h2/unpackedheaders.h>
+#include <h2/h2connection.h>
 #include <http/chunkinputstream.h>
 #include <http/chunkoutputstream.h>
 #include <http/clientcache.h>
@@ -877,6 +878,16 @@ int HttpSession::readReqBody()
         if (ret > 0)
         {
             readbytes += ret;
+            if (m_request.getContentFinished()
+                > HttpServerConfig::getInstance().getMaxReqBodyLen())
+            {
+                LS_NOTICE(getLogSession(), "Request body is too big! %lld",
+                          (long long)m_request.getContentFinished());
+                m_request.keepAlive(false);
+                setFlag(HSF_REQ_BODY_DONE);
+                getStream()->wantRead(0);
+                return SC_413;
+            }
             if (pParser && pParser->isParsePost())
             {
                 if (!pParser->isParseUploadByFilePath())
@@ -930,6 +941,9 @@ int HttpSession::readReqBody()
         m_pHandler->onRead(this);
         //return 0;
     }
+
+    if (detectContentLenMismatch(0) == LS_FAIL)
+        return SC_400;
 
     if (m_pChunkIS)
     {
@@ -1046,11 +1060,40 @@ int HttpSession::readReqBodyTermination(LsiSession *pSession, char *pBuf,
 }
 
 
+int HttpSession::adjustUnpackedReqBodyLength()
+{
+    if (getStream()->getFlag(HIO_FLAG_PEER_SHUTDOWN))
+    {
+        if (m_request.getContentLength() > 0)
+        {
+            LS_DBG_L(getLogSession(),
+                    "Status 400: EOS marked, conflict with request content length: %jd",
+                    m_request.getContentLength());
+            return SC_400;
+        }
+        m_request.setContentLength(0);
+        if (HttpMethod::expectReqBody(m_request.getMethod())
+            && !m_request.isHeaderSet(HttpHeader::H_CONTENT_LENGTH))
+            m_request.addContentLenHeader(0);
+    }
+    else if (m_request.isBodySizeUnknown()
+             && !HttpMethod::expectReqBody(m_request.getMethod()))
+    {
+        // No Content-Length and the stream is still open.  HTTP/3 never
+        // sees FIN at this point, so only body-bearing methods read the
+        // body until end of stream; others are treated as bodiless.
+        m_request.setContentLength(0);
+    }
+    return 0;
+}
+
+
 int HttpSession::processUnpackedHeaders()
 {
     UnpackedHeaders *header = getStream()->getReqHeaders();
     if (!header)
         return LS_FAIL;
+    m_request.setContentLength(LSI_BODY_SIZE_UNKNOWN);
     int ret = m_request.processUnpackedHeaders(header);
     LS_DBG_L(getLogSession(),
                 "processHeader() returned %d, header state: %d.",
@@ -1061,29 +1104,16 @@ int HttpSession::processUnpackedHeaders()
     if (ret == 0)
     {
         getStream()->setReqHeaders(NULL);
-        if (getStream()->getFlag(HIO_FLAG_PEER_SHUTDOWN))
-        {
-            if (m_request.getContentLength() > 0)
-            {
-                LS_DBG_L(getLogSession(),
-                        "Status 400: EOS marked, conflict with request content length: %jd",
-                        m_request.getContentLength());
-                ret = SC_400;
-                goto err;
-            }
-        }
-        else
-        {
-            if ((m_request.getContentLength() == 0)
-                && (method == HttpMethod::HTTP_POST || method == HttpMethod::HTTP_PATCH))
-                m_request.setContentLength(LSI_BODY_SIZE_UNKNOWN);
-        }
+        ret = adjustUnpackedReqBodyLength();
+        if (ret)
+            goto err;
         m_iFlag &= ~HSF_URI_PROCESSED;
         m_processState = HSPS_NEW_REQ;
         smProcessReq();
         return 0;
     }
 err:
+    m_request.setContentLength(0);
     m_processState = HSPS_HTTP_ERROR;
     if (getStream()->getState() < HIOS_SHUTDOWN)
         httpError(ret);
@@ -1533,6 +1563,13 @@ int HttpSession::processWebSocketUpgrade(HttpVHost *pVHost,
 
 int HttpSession::processHttp2Upgrade(const HttpVHost *pVHost)
 {
+    int encodedLen;
+    const char *encoded = m_request.getHttp2Settings(encodedLen);
+    AutoBuf settings;
+    if (H2Connection::decodeH2cSettings(encoded, encodedLen, settings)
+        == LS_FAIL)
+        return SC_400;
+
     HioHandler *pHandler;
     pHandler = HioHandlerFactory::getHandler(HIOS_PROTO_HTTP2);
     if (!pHandler)
@@ -1542,7 +1579,9 @@ int HttpSession::processHttp2Upgrade(const HttpVHost *pVHost)
     pStream->switchHandler(this, pHandler);
     pStream->setProtocol(HIOS_PROTO_HTTP2);
     pHandler->attachStream(pStream);
-    pHandler->h2cUpgrade(this, NULL, 0);
+    if (pHandler->h2cUpgrade(this, settings.begin(), settings.size())
+        == LS_FAIL)
+        return LS_FAIL;
     setFlag2(HSF2_IS_HTTP2, 1);
     return 0;
 }
@@ -1578,6 +1617,23 @@ int HttpSession::hookResumeCallback(lsi_session_t *session, long lParam,
 }
 
 
+bool HttpSession::isProxyHeaderTrusted(int useProxyHeader, int peerAccess)
+{
+    return (useProxyHeader == 1) || (useProxyHeader == 4)
+        || (((useProxyHeader == 2) || (useProxyHeader == 3))
+            && (peerAccess == AC_TRUST));
+}
+
+
+//A peer on the trusted IP list may assert the original scheme even when
+//client IP replacement from proxy headers is disabled.
+bool HttpSession::isForwardedSchemeTrusted(int useProxyHeader, int peerAccess)
+{
+    return (peerAccess == AC_TRUST)
+        || isProxyHeaderTrusted(useProxyHeader, peerAccess);
+}
+
+
 int HttpSession::processNewReqInit()
 {
     int ret;
@@ -1589,10 +1645,11 @@ int HttpSession::processNewReqInit()
 
     HttpServerConfig &httpServConf = HttpServerConfig::getInstance();
     int useProxyHeader = httpServConf.getUseProxyHeader();
-    bool trustProxyHeaders = (useProxyHeader == 1) || (useProxyHeader == 4)
-        || (((useProxyHeader == 2) || (useProxyHeader == 3))
-            && (getClientInfo()->getAccess() == AC_TRUST));
+    int peerAccess = getClientInfo()->getAccess();
+    bool trustProxyHeaders = isProxyHeaderTrusted(useProxyHeader, peerAccess);
     m_request.processCacheFrontendHeader(trustProxyHeaders);
+    if (!isForwardedSchemeTrusted(useProxyHeader, peerAccess))
+        m_request.clearForwardedHttps();
     if (getStream()->isSpdy())
     {
         //m_request.orGzip(REQ_GZIP_ACCEPT | httpServConf.getGzipCompress());
@@ -1700,10 +1757,14 @@ int HttpSession::processNewReqInit()
             return mapAndAuthWebSocketUpgrade(pWsContext);
     }
 
-    if (httpServConf.getEnableH2c() == 1 && m_request.isHttp2Upgrade())
+    if (httpServConf.getEnableH2c() == 1
+        && m_request.getCrypto() == NULL
+        && m_request.isHttp2Upgrade())
     {
         //  setProcessState(HSPS_WEBSOCKET);
-        processHttp2Upgrade(pVHost);
+        ret = processHttp2Upgrade(pVHost);
+        if (ret != 0)
+            return ret;
     }
 
     if (m_request.getContextState(EXPECT_100))
@@ -2628,7 +2689,17 @@ int HttpSession::setUpdateStaticFileCache(const char *pPath, int pathLen,
     if (ret)
     {
         LS_DBG_L(getLogSession(), "getCacheElement() returned %d.", ret);
+        if (fd != -1)
+            close(fd);
         return ret;
+    }
+    if (fd != -1 && pCache->getFileData()->getfd() != fd)
+    {
+        if (!pCache->getFileData()->isCached()
+            && pCache->getFileData()->getfd() == -1)
+            pCache->getFileData()->setfd(fd);
+        else
+            close(fd);
     }
     pCache->setLastAccess(DateTime::s_curTime);
     m_sendFileInfo.setFileData(pCache);
@@ -2797,6 +2868,12 @@ int HttpSession::handlerProcess(const HttpHandler *pHandler)
     }
     if (m_request.getContext() && m_request.getContext()->isRailsContext())
         setFlag(HSF_REQ_WAIT_FULL_BODY);
+    // These protocols send CONTENT_LENGTH up front, so a chunked or
+    // unknown-length body must be complete before the request starts.
+    if ((type == HandlerType::HT_LSAPI || type == HandlerType::HT_SCGI
+         || type == HandlerType::HT_UWSGI)
+        && m_request.getContentLength() < 0)
+        setFlag(HSF_REQ_WAIT_FULL_BODY);
     if (pHandler->getUtilRatio() > 400)
     {
         setFlag(HSF_REQ_WAIT_FULL_BODY);
@@ -2806,6 +2883,12 @@ int HttpSession::handlerProcess(const HttpHandler *pHandler)
     if (testFlag(HSF_REQ_WAIT_FULL_BODY | HSF_REQ_BODY_DONE) ==
         HSF_REQ_WAIT_FULL_BODY)
     {
+        // A throttled retry passed the limit but the body is incomplete:
+        // go back to body reading so onReadEx() drains it and reqBodyDone()
+        // resumes here. Staying in HSS_THROTTLING drops read interest, and
+        // a fully buffered H2 body never gets another read event.
+        if (getState() == HSS_THROTTLING)
+            setState(HSS_READING_BODY);
         getStream()->wantRead(1);
         return 0;
     }
@@ -3068,6 +3151,16 @@ int HttpSession::buildErrorResponse(const char *errMsg)
         if (nLocation > 0)
             location = strndup(p, nLocation);
     }
+    //RFC 9110 requires Allow on 405; keep the one set by the handler.
+    char *allow = NULL;
+    int nAllow = 0;
+    if (errCode == SC_405)
+    {
+        const char *p;
+        if (m_response.getRespHeaders().getHeader("Allow", 5, &p, nAllow) == 0
+            && nAllow > 0)
+            allow = strndup(p, nAllow);
+    }
 
 //     if (getSsiRuntime())
 //     {
@@ -3094,6 +3187,11 @@ int HttpSession::buildErrorResponse(const char *errMsg)
         m_response.getRespHeaders().add(HttpRespHeaders::H_LOCATION, location,
                                         nLocation);
         free(location);
+    }
+    if (allow)
+    {
+        m_response.getRespHeaders().add("Allow", 5, allow, nAllow);
+        free(allow);
     }
 
     //m_response.prepareHeaders( &m_request );
@@ -3189,7 +3287,7 @@ int HttpSession::onReadEx()
             && !(m_iFlag & HSF_HANDLER_DONE))
         {
             ret = readReqBody();
-            if (ret == SC_403 && m_request.isMultipartBodyBlocked())
+            if (ret > 0)
             {
                 // The body was rejected mid-stream; a handler may already be
                 // running against it. Tear it down before sending the error so
@@ -4103,6 +4201,8 @@ int HttpSession::setupRespBodyBuf()
             LS_ERROR(getLogSession(), "Failed to initialize VMemBuf, "
                      "response body len: %lld.",
                      (long long)m_response.getContentLen());
+            HttpResourceManager::getInstance().recycle(getRespBodyBuf());
+            setRespBodyBuf(NULL);
             return LS_FAIL;
         }
         getRespBodyBuf()->validateCurWPos();
@@ -4322,8 +4422,11 @@ int HttpSession::appendDynBody(const char *pBuf, int len)
     int ret;
     if (!getRespBodyBuf())
     {
-        setupDynRespBodyBuf();
+        ret = setupDynRespBodyBuf();
+        if (ret == LS_FAIL)
+            return LS_FAIL;
         if (!getRespBodyBuf())
+            //HEAD and status-defined bodyless responses discard body bytes.
             return len;
     }
 
@@ -4779,8 +4882,9 @@ int HttpSession::flush()
 
     if (!isRespHeaderSent())
     {
-        if (sendRespHeaders())
-            return LS_DONE;
+        ret = sendRespHeaders();
+        if (ret)
+            return ret == LS_FAIL ? LS_FAIL : LS_DONE;
     }
 
     if (!isNoRespBody())
@@ -4985,18 +5089,19 @@ int HttpSession::sendRespHeaders()
         clearFlag(HSF_RESP_HEADER_SENT);
         return 1;
     }
-    setFlag(HSF_RESP_HEADER_SENT);
-
     if (LS_LOG_ENABLED(LOG4CXX_NS::Level::DBG_HIGH))
         m_response.getRespHeaders().dump(getLogSession(), 1);
 
-    if (getStream()->sendRespHeaders(&m_response.getRespHeaders(),
-                                     isNoBody ? SHF_EOS : SHF_NONE) == LS_FAIL)
+    int ret = getStream()->sendRespHeaders(&m_response.getRespHeaders(),
+                                           isNoBody ? SHF_EOS : SHF_NONE);
+    if (ret == LS_FAIL)
     {
-        clearFlag(HSF_RESP_HEADER_SENT);
+        LS_DBG_L(getLogSession(), "Failed to send response headers.");
         setState(HSS_IO_ERROR);
-        return 1;
+        getStream()->tobeClosed();
+        return LS_FAIL;
     }
+    setFlag(HSF_RESP_HEADER_SENT);
     setState(HSS_WRITING);
     return 0;
 }
@@ -5169,7 +5274,7 @@ int HttpSession::openStaticFile(const char *pPath, int pathLen,
 {
     int fd;
     *status = 0;
-    fd = ::open(pPath, O_RDONLY);
+    fd = ::open(pPath, O_RDONLY | O_NONBLOCK);
     LS_DBG_M(getLogSession(), "openStaticFile: %s, fd: %d\n", pPath, fd);
     if (fd == -1)
     {
@@ -5229,18 +5334,12 @@ int HttpSession::initSendFileInfo(const char *pPath, int pathLen)
     ret = fstat(fd, &st);
     if (ret != -1)
         ret = setUpdateStaticFileCache(pPath, pathLen, fd, st);
-    if (ret)
-    {
+    else
         close(fd);
+    if (ret)
         return ret;
-    }
     pData = m_sendFileInfo.getFileData();
     FileCacheDataEx *pECache = m_sendFileInfo.getECache();
-    if (pData->getFileData()->getfd() != -1
-        && fd != pData->getFileData()->getfd())
-        close(fd);
-    if (pData->getFileData()->getfd() == -1)
-        pData->getFileData()->setfd(fd);
     if (pData->getFileData() == pECache)
     {
         pECache->incRef();
@@ -5845,13 +5944,14 @@ int HttpSession::contentEncodingFixup()
     const char *pContentEncoding = m_response.getRespHeaders().getHeader(
                                        HttpRespHeaders::H_CONTENT_ENCODING, &len);
     if ((!(m_request.gzipAcceptable() & REQ_GZIP_ACCEPT))
-        && (!(m_request.brAcceptable() & REQ_BR_ACCEPT))
-        && (!(m_request.zstdAcceptable() & REQ_ZSTD_ACCEPT)))
+        && (!(m_request.brAcceptable() & REQ_BR_ACCEPT)))
     {
         //modgzip's decompress filter is zlib only, so it can only undo gzip
         //and deflate. Running it over brotli (or any other encoding the
         //backend picked) would corrupt the body instead of decoding it.
-        int encoding = HttpCgiTool::parseContentEncoding(pContentEncoding, len);
+        //Repeated fields form a coding stack it cannot undo either.
+        int encoding = HttpCgiTool::getContentEncoding(
+                           m_response.getRespHeaders());
         if (encoding == UPSTREAM_ENCODING_GZIP
             || encoding == UPSTREAM_ENCODING_DEFLATE)
         {

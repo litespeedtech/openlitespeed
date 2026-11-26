@@ -84,6 +84,8 @@ StaticFileCacheData * StaticFileCache::newCache(const char *pPath, int pathLen,
         int ret = pData->build(fd, pPath, pathLen, fileStat);
         if (ret)
         {
+            //getCacheElement() leaves ownership with its caller on failure.
+            pData->getFileData()->setfd(-1);
             delete pData;
             pData = NULL;
         }

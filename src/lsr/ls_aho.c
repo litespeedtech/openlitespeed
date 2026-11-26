@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include <lsr/ls_aho.h>
+#include <lsr/ls_fileio.h>
 #include <lsr/ls_pool.h>
 
 #include <inttypes.h>
@@ -185,7 +186,7 @@ int ls_aho_addfromfile(ls_aho_t *pThis, const char *filename)
     FILE *fp;
     int ret;
 
-    if ((fp = fopen(filename, "rb")) == NULL)
+    if ((fp = ls_fio_fopen_for_read(filename, "rb")) == NULL)
     {
 #ifdef LS_AHO_DEBUG
         printf("failed to open file: %s\n", filename);

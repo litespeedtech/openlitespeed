@@ -148,6 +148,8 @@ class HttpHeaderOps;
 #define BIT2_IPTOLOC            (1<<22)
 #define BIT2_CHECK_CAPTCHA      (1<<23)
 
+#define BIT2_AUTO_CONTEXT       (1<<30)
+
 
 //last bit, if set, is a NULL context
 #define BIT2_NULL_CONTEXT       (1<<31)
@@ -278,6 +280,7 @@ public:
     uint32_t isCacheable() const       {   return m_iConfigBits2 & BIT2_URI_CACHEABLE; }
 
     uint32_t isNullContext()           { return m_iConfigBits2 & BIT2_NULL_CONTEXT; }
+    uint32_t isAutoContext() const     { return m_iConfigBits2 & BIT2_AUTO_CONTEXT; }
 
     const char *getLocation() const {   return m_sLocation.c_str();    }
     int getLocationLen() const       {   return m_sLocation.len();      }

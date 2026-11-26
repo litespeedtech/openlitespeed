@@ -9,6 +9,15 @@ Note: If compiling does not work, try "gmake" instead of "make". FreeBSD need to
 
 3. Copy the file to the modules directory in your OpenLiteSpeed installation. (Normally, it should be $LSWS_ROOT/modules/.)
 
+The "modsecurity" directive accepts on, off, or always. With "on", requests
+served from the static file cache or LSCache skip inspection after the URL has
+passed once, for performance. "always" inspects those requests too:
+
+ module mod_security {
+ modsecurity always
+ ...
+ }
+
 For configuration instructions, please refer to http://open.litespeedtech.com/mediawiki/index.php/Help:Modules:mod_security
 
 Thanks and enjoy.

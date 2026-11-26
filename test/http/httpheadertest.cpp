@@ -143,6 +143,17 @@ SUITE(HttpHeaderTest)
         int i;
         for (i = 0; i < size; i++)
         {
+            if (i < HttpHeader::H_HEADER_END)
+            {
+                CHECK_EQUAL((int)strlen(s_pHeaders[i]),
+                            HttpHeader::getHeaderStringLen(i));
+                CHECK(0 == strncasecmp(s_pHeaders[i],
+                                       HttpHeader::getHeaderName(i),
+                                       strlen(s_pHeaders[i])));
+                CHECK(0 == strncasecmp(s_pHeaders[i],
+                                       HttpHeader::getHeaderNameLowercase(i),
+                                       strlen(s_pHeaders[i])));
+            }
             if (i < HttpHeader::H_TE)
             {
                 //printf( "%s\n", s_pHeaders[i] );
@@ -151,9 +162,6 @@ SUITE(HttpHeaderTest)
                 CHECK(i == index);
                 CHECK((int)strlen(s_pHeaders[i]) ==
                       HttpHeader::getHeaderStringLen(i));
-//            CHECK( 0 == strncasecmp( s_pHeaders[i],
-//                                    HttpHeader::getHeader( i ),
-//                                    strlen( s_pHeaders[i]) ) );
             }
             else
             {
@@ -522,6 +530,59 @@ SUITE(HttpHeaderTest)
         CHECK(h.getHeader("x-test", 6, &pVal, valLen) == 0);
         CHECK(valLen == 7);
         CHECK(memcmp(pVal, "one,two", 7) == 0);
+    }
+
+
+    TEST(respHeadersRejectUnsafeFields)
+    {
+        HttpRespHeaders h;
+        const char *pVal = NULL;
+        int valLen = 0;
+
+        CHECK_EQUAL(0, h.add("X-Test!#$%&'*+-.^_`|~", 21,
+                             "safe\t\200", 6));
+        CHECK_EQUAL(1, h.getCount());
+
+        CHECK_EQUAL(LS_FAIL, h.add("Bad Name", 8, "value", 5));
+        CHECK_EQUAL(LS_FAIL, h.add("Bad:Name", 8, "value", 5));
+        CHECK_EQUAL(LS_FAIL, h.add("Bad\r\nInjected", 13, "value", 5));
+        CHECK_EQUAL(LS_FAIL, h.add(NULL, 4, "value", 5));
+
+        static const char badCr[] = "safe\rInjected: yes";
+        static const char badLf[] = "safe\nInjected: yes";
+        static const char badNul[] = {'a', '\0', 'b'};
+        static const char badCtl[] = {'a', '\1', 'b'};
+        static const char badDel[] = {'a', '\177', 'b'};
+        CHECK_EQUAL(LS_FAIL, h.add("X-CR", 4, badCr, sizeof(badCr) - 1));
+        CHECK_EQUAL(LS_FAIL, h.add("X-LF", 4, badLf, sizeof(badLf) - 1));
+        CHECK_EQUAL(LS_FAIL, h.add("X-Nul", 5, badNul, sizeof(badNul)));
+        CHECK_EQUAL(LS_FAIL, h.add("X-Ctl", 5, badCtl, sizeof(badCtl)));
+        CHECK_EQUAL(LS_FAIL, h.add("X-Del", 5, badDel, sizeof(badDel)));
+        CHECK_EQUAL(LS_FAIL, h.add("X-Null", 6, NULL, 1));
+        CHECK_EQUAL(1, h.getCount());
+
+        CHECK_EQUAL(LS_FAIL, h.parseAdd("Bad\v: value\r\n", 13));
+        CHECK_EQUAL(LS_FAIL, h.parseAdd("X-Leading: \vvalue\r\n", 19));
+        CHECK_EQUAL(LS_FAIL, h.parseAdd("X-Trailing: value\v\r\n", 20));
+        CHECK_EQUAL(1, h.getCount());
+
+        CHECK_EQUAL(0, h.add(HttpRespHeaders::H_LOCATION, "/safe", 5));
+        CHECK_EQUAL(LS_FAIL,
+                    h.appendLastVal("\r\nInjected: yes", 15));
+        pVal = h.getHeader(HttpRespHeaders::H_LOCATION, &valLen);
+        CHECK(pVal != NULL);
+        CHECK_EQUAL(5, valLen);
+        CHECK(memcmp(pVal, "/safe", 5) == 0);
+
+        static const char headerBlock[] =
+            "X-Good: yes\r\nX-Bad: no\1\r\n";
+        CHECK_EQUAL(LS_FAIL,
+                    h.parseAdd(headerBlock, sizeof(headerBlock) - 1,
+                               LSI_HEADEROP_ADD));
+        CHECK_EQUAL(0, h.getHeader("x-good", 6, &pVal, valLen));
+        CHECK_EQUAL(3, valLen);
+        CHECK(memcmp(pVal, "yes", 3) == 0);
+        CHECK_EQUAL(-1, h.getHeader("x-bad", 5, &pVal, valLen));
     }
 
 #if 0

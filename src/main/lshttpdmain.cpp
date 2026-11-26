@@ -89,12 +89,14 @@
 #endif
 #include <sys/stat.h>
 
-#define GRACEFUL_PID_FILE   DEFAULT_TMP_DIR "graceful.pid"
+#define GRACEFUL_PID_FILE   DEFAULT_TMP_DIR "/graceful.pid"
+#define CORE_DUMP_DIR       DEFAULT_TMP_DIR "/swap"
+#define CORE_ARCHIVE_DIR    DEFAULT_TMP_DIR "/bak_core"
 
 /***
  * Do not change the below format, it will be set correctly while packing the code
  */
-#define BUILDTIME  "built: Thu Oct 22 18:54:45 UTC 2026"
+#define BUILDTIME  "built: Wed Nov 25 22:18:05 UTC 2026"
 
 static const char s_pVersionFull[] = "LiteSpeed/" PACKAGE_VERSION
         " Open (" LS_MODULE_VERSION_INFO_ONELINE ") BUILD (" BUILDTIME ")";
@@ -179,6 +181,94 @@ int LshttpdMain::childExit(pid_t ch_pid, int stat)
 }
 
 
+static int isCoreFile(int fd, const char *name)
+{
+    struct stat st;
+    return strncmp(name, "core", 4) == 0
+           && fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+           && S_ISREG(st.st_mode);
+}
+
+
+static void archiveCoreFiles()
+{
+    int parentFd = open(DEFAULT_TMP_DIR,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentFd == -1)
+        return;
+    int coreFd = openat(parentFd, "swap",
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (coreFd == -1)
+    {
+        close(parentFd);
+        return;
+    }
+    if (mkdirat(parentFd, "bak_core", 0700) == -1 && errno != EEXIST)
+    {
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+    int bakFd = openat(parentFd, "bak_core",
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (bakFd == -1)
+    {
+        LS_WARN("Cannot open core backup directory: %s", strerror(errno));
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+    if ((getuid() == 0 && fchown(bakFd, 0, 0) == -1)
+        || fchmod(bakFd, 0700) == -1)
+    {
+        LS_WARN("Cannot secure core backup directory: %s", strerror(errno));
+        close(bakFd);
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+
+    DIR *dir = fdopendir(dup(bakFd));
+    if (dir)
+    {
+        struct dirent *entry;
+        int count = 0;
+        while ((entry = readdir(dir)) != NULL)
+            if (isCoreFile(bakFd, entry->d_name))
+                ++count;
+        if (count >= 5)
+        {
+            rewinddir(dir);
+            while ((entry = readdir(dir)) != NULL)
+                if (isCoreFile(bakFd, entry->d_name))
+                    unlinkat(bakFd, entry->d_name, 0);
+        }
+        closedir(dir);
+    }
+
+    dir = fdopendir(dup(coreFd));
+    if (dir)
+    {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL)
+        {
+            if (!isCoreFile(coreFd, entry->d_name))
+                continue;
+            if (renameat(coreFd, entry->d_name,
+                         bakFd, entry->d_name) == -1)
+                LS_WARN("Failed to archive core file %s: %s",
+                        entry->d_name, strerror(errno));
+            else if (!isCoreFile(bakFd, entry->d_name))
+                unlinkat(bakFd, entry->d_name, 0);
+        }
+        closedir(dir);
+    }
+    close(bakFd);
+    close(coreFd);
+    close(parentFd);
+}
+
+
 int LshttpdMain::childSignaled(pid_t pid, int signal, int coredump)
 {
     static char pCoreFile[2][30] =
@@ -229,19 +319,7 @@ int LshttpdMain::childSignaled(pid_t pid, int signal, int coredump)
 #endif
 
     if (coredump)
-    {
-
-        if (access(DEFAULT_TMP_DIR "/bak_core", X_OK) == -1)
-            ::system("mkdir " DEFAULT_TMP_DIR "/bak_core");
-
-        else
-        {
-            int status = ::system("expr `ls " DEFAULT_TMP_DIR "/bak_core | wc -l` \\< 5");
-            if (WEXITSTATUS(status))
-                ::system("rm " DEFAULT_TMP_DIR "/bak_core/*");
-        }
-        ::system("mv " DEFAULT_TMP_DIR "/core* " DEFAULT_TMP_DIR "/bak_core");
-    }
+        archiveCoreFiles();
     return 0;
 }
 
@@ -490,7 +568,7 @@ int LshttpdMain::SendCrashNotification(pid_t pid, int signal, int coredump,
                            s_uname.release,
                            s_uname.version,
                            s_uname.machine,
-                           DEFAULT_TMP_DIR);
+                           CORE_ARCHIVE_DIR);
     }
     char achFileName[50] = "/tmp/m-XXXXXX";
     int fd = mkstemp(achFileName);
@@ -508,7 +586,7 @@ int LshttpdMain::SendCrashNotification(pid_t pid, int signal, int coredump,
                     "%s --batch --command=%s/admin/misc/gdb-bt %s/bin/lshttpd %s/core* >> %s",
                     pGDB, MainServerConfigObj.getServerRoot(),
                     MainServerConfigObj.getServerRoot(),
-                    DEFAULT_TMP_DIR, achFileName);
+                    CORE_DUMP_DIR, achFileName);
 
         if (::system(achCmd) == 0)
         {
@@ -1094,16 +1172,228 @@ static void enableCoreDump()
 
 #endif
 
-    ::chdir(DEFAULT_TMP_DIR);
+    if (::chdir(CORE_DUMP_DIR) == -1)
+        LS_WARN("Cannot change to core directory %s: %s",
+                CORE_DUMP_DIR, strerror(errno));
 }
 
 
-void LshttpdMain::changeOwner()
+static int removeOldOwnedEntries(int fd, uid_t oldOwner, dev_t device,
+                                 int depth, int *count)
+{
+    DIR *dir = fdopendir(dup(fd));
+    if (!dir)
+        return LS_FAIL;
+    struct dirent *entry;
+    int ret = 0;
+    while (1)
+    {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry)
+        {
+            if (errno)
+                ret = -1;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0
+            || strcmp(entry->d_name, "..") == 0
+            || (depth == 0 && (strcmp(entry->d_name, "swap") == 0
+                               || strcmp(entry->d_name, "lshttpd.pid") == 0)))
+            continue;
+        struct stat st;
+        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1)
+        {
+            if (errno == ENOENT)
+                continue;
+            ret = -1;
+            break;
+        }
+        if (st.st_uid != oldOwner)
+            continue;
+        if (++*count > 10000)
+        {
+            errno = E2BIG;
+            ret = -1;
+            break;
+        }
+        if (S_ISDIR(st.st_mode))
+        {
+            if (depth >= 32 || st.st_dev != device)
+            {
+                errno = ELOOP;
+                ret = -1;
+                break;
+            }
+            int childFd = openat(fd, entry->d_name,
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
+            if (childFd == -1 || fstat(childFd, &opened) == -1
+                || opened.st_uid != oldOwner || opened.st_dev != device
+                || opened.st_ino != st.st_ino)
+            {
+                if (childFd != -1)
+                    close(childFd);
+                errno = EAGAIN;
+                ret = -1;
+                break;
+            }
+            ret = removeOldOwnedEntries(childFd, oldOwner, device,
+                                        depth + 1, count);
+            close(childFd);
+            if (ret == -1)
+                break;
+            ret = unlinkat(fd, entry->d_name, AT_REMOVEDIR);
+        }
+        else
+            ret = unlinkat(fd, entry->d_name, 0);
+        if (ret == -1)
+            break;
+    }
+    int savedErrno = errno;
+    closedir(dir);
+    if (ret == -1)
+        errno = savedErrno;
+    return ret;
+}
+
+
+static int cleanMigratedTmpDir(uid_t oldOwner)
+{
+    int fd = open(DEFAULT_TMP_DIR,
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return LS_FAIL;
+    struct stat st;
+    int count = 0;
+    int ret = fstat(fd, &st);
+    if (ret == 0)
+        ret = removeOldOwnedEntries(fd, oldOwner, st.st_dev, 0, &count);
+    close(fd);
+    return ret;
+}
+
+
+static int prepareTmpDir(uid_t *oldOwner)
+{
+    if (mkdir(DEFAULT_TMP_DIR, 0755) == -1 && errno != EEXIST)
+        return LS_FAIL;
+    int fd = open(DEFAULT_TMP_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return LS_FAIL;
+    struct stat st, pathSt;
+    int ret = fstat(fd, &st);
+    if (ret == 0)
+        *oldOwner = st.st_uid;
+    if (ret == 0 && (!S_ISDIR(st.st_mode)
+                     || (getuid() != 0 && st.st_uid != getuid())))
+    {
+        errno = EPERM;
+        ret = -1;
+    }
+    if (ret == 0 && getuid() == 0)
+        ret = fchown(fd, 0, 0);
+    if (ret == 0)
+        ret = fchmod(fd, 0755);
+    // A previous owner could replace the entry in sticky /tmp before fchown().
+    if (ret == 0 && (lstat(DEFAULT_TMP_DIR, &pathSt) == -1
+                     || !S_ISDIR(pathSt.st_mode)
+                     || fstat(fd, &st) == -1
+                     || st.st_dev != pathSt.st_dev || st.st_ino != pathSt.st_ino))
+    {
+        errno = EAGAIN;
+        ret = -1;
+    }
+    // Old installations can leave a worker-owned PID file in the directory.
+    // Once the parent is secure, bring only a regular single-link file under
+    // the server owner's control before PidFile opens it.
+    if (ret == 0 && getuid() == 0)
+    {
+        int pidFd = openat(fd, "lshttpd.pid",
+                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (pidFd != -1)
+        {
+            if (fstat(pidFd, &st) == -1 || !S_ISREG(st.st_mode)
+                || st.st_nlink != 1
+                || fchown(pidFd, 0, 0) == -1)
+            {
+                errno = EPERM;
+                ret = -1;
+            }
+            close(pidFd);
+        }
+        else if (errno != ENOENT)
+            ret = -1;
+    }
+    close(fd);
+    return ret;
+}
+
+
+static int prepareOwnedChild(int parentFd, const char *name, uid_t uid,
+                             gid_t gid, mode_t mode)
+{
+    struct stat oldEntry;
+    if (fstatat(parentFd, name, &oldEntry, AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        if (!S_ISDIR(oldEntry.st_mode))
+        {
+            if (unlinkat(parentFd, name, 0) == -1)
+                return LS_FAIL;
+            LS_WARN("Removed non-directory entry %s; recreating it as a "
+                    "directory", name);
+        }
+    }
+    else if (errno != ENOENT)
+        return LS_FAIL;
+    if (mkdirat(parentFd, name, mode) == -1 && errno != EEXIST)
+        return LS_FAIL;
+    int fd = openat(parentFd, name,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return LS_FAIL;
+    struct stat st;
+    int ret = fstat(fd, &st);
+    if (ret == 0 && !S_ISDIR(st.st_mode))
+    {
+        errno = ENOTDIR;
+        ret = -1;
+    }
+    if (ret == 0 && getuid() == 0)
+        ret = fchown(fd, uid, gid);
+    else if (ret == 0 && st.st_uid != getuid())
+    {
+        errno = EPERM;
+        ret = -1;
+    }
+    if (ret == 0)
+        ret = fchmod(fd, mode);
+    close(fd);
+    return ret;
+}
+
+
+int LshttpdMain::changeOwner()
 {
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
-    chown(DEFAULT_TMP_DIR, procConfig.getUid(), procConfig.getGid());
-    //chown( PID_FILE, procConfig.getUid(), procConfig.getGid() );
-    chown(DEFAULT_SWAP_DIR, procConfig.getUid(), procConfig.getGid());
+    int tmpFd = open(DEFAULT_TMP_DIR,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tmpFd == -1)
+        return LS_FAIL;
+    int ret = prepareOwnedChild(tmpFd, "swap", procConfig.getUid(),
+                                procConfig.getGid(), 0700);
+    close(tmpFd);
+    if (ret == -1)
+        return LS_FAIL;
+
+    int rootFd = open(MainServerConfig::getInstance().getServerRoot(),
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+        return LS_FAIL;
+    ret = prepareOwnedChild(rootFd, "extapp-sock", procConfig.getUid(),
+                            procConfig.getGid(), 0711);
+    close(rootFd);
+    return ret;
 }
 
 
@@ -1129,6 +1419,7 @@ void LshttpdMain::removeOldRtreport()
 int LshttpdMain::init(int argc, char *argv[])
 {
     int ret;
+    uid_t oldTmpOwner = 0;
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
     if (argc > 1)
         parseOpt(argc, argv);
@@ -1144,10 +1435,22 @@ int LshttpdMain::init(int argc, char *argv[])
 
     if (!m_iConfTestMode)
     {
-        mkdir(DEFAULT_TMP_DIR,  0755);
+        if (prepareTmpDir(&oldTmpOwner) == -1)
+        {
+            fprintf(stderr, "[ERROR] Invalid temporary directory %s: %s\n",
+                    DEFAULT_TMP_DIR, strerror(errno));
+            return 1;
+        }
 
         if (testRunningServer() != 0)
             return 2;
+        if (getuid() == 0 && oldTmpOwner != 0
+            && cleanMigratedTmpDir(oldTmpOwner) == -1)
+        {
+            fprintf(stderr, "[ERROR] Failed to remove old temporary entries: %s\n",
+                    strerror(errno));
+            return 1;
+        }
     }
     else
         MainServerConfig::getInstance().setConfTestMode(1);
@@ -1184,7 +1487,14 @@ int LshttpdMain::init(int argc, char *argv[])
                  MainServerConfigObj.getGroup(), procConfig.getGid());
         return 1;
     }
-    changeOwner();
+    if (!m_iConfTestMode && changeOwner() == -1)
+    {
+        fprintf(stderr, "[ERROR] Failed to prepare swap or extapp-sock: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    if (!m_iConfTestMode)
+        archiveCoreFiles();
 
 #ifndef IS_LSCPD
     plainconf::flushErrorLog();
@@ -1352,7 +1662,7 @@ int LshttpdMain::main(int argc, char *argv[])
         if (m_iConfTestMode)
         {
             int ret = 0;
-            int fd = ::open(TEST_CONF_LOG, O_RDONLY);
+            int fd = ::open(TEST_CONF_LOG, O_RDONLY | O_NONBLOCK);
             if (fd != -1)
             {
                 struct stat st;
@@ -2162,7 +2472,7 @@ static long getBootTime()
         return s_boot_time;
     s_jiffies_per_sec = sysconf(_SC_CLK_TCK);
     char stat_buf[40960];
-    int fd = open("/proc/stat",O_RDONLY);
+    int fd = open("/proc/stat", O_RDONLY | O_NONBLOCK);
 
     if (fd < 0)
         return -1;
@@ -2189,7 +2499,7 @@ static long getProcessNameStartTimeSinceBoot(int pid, char *proc_name)
     char stat_buf[4096];
     char proc_pid_path[80];
     snprintf(proc_pid_path, sizeof(proc_pid_path), "/proc/%d/stat", pid);
-    int fd = open(proc_pid_path ,O_RDONLY);
+    int fd = open(proc_pid_path, O_RDONLY | O_NONBLOCK);
 
     if(fd < 0)
         return -1;

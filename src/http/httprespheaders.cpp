@@ -289,7 +289,58 @@ inline void appendLowerCase(char *dest, const char *src, int n)
 {
     const char *end = src + n;
     while (src < end)
-        *dest++ = tolower(*src++);
+        *dest++ = tolower((unsigned char)*src++);
+}
+
+
+static bool isRespHeaderNameValid(const char *pName, unsigned int nameLen)
+{
+    if (pName == NULL || nameLen == 0 || nameLen > HRH_MAX_LEN)
+        return false;
+
+    const unsigned char *p = (const unsigned char *)pName;
+    const unsigned char *pEnd = p + nameLen;
+    for (; p < pEnd; ++p)
+    {
+        if ((*p >= '0' && *p <= '9')
+            || (*p >= 'A' && *p <= 'Z')
+            || (*p >= 'a' && *p <= 'z'))
+            continue;
+        switch (*p)
+        {
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            continue;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+
+static bool isRespHeaderValueValid(const char *pVal, unsigned int valLen)
+{
+    if (valLen > HRH_MAX_LEN || (pVal == NULL && valLen != 0))
+        return false;
+    if (valLen == 0)
+        return true;
+
+    const unsigned char *p = (const unsigned char *)pVal;
+    const unsigned char *pEnd = p + valLen;
+    for (; p < pEnd; ++p)
+    {
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
+            return false;
+    }
+    return true;
+}
+
+
+static inline bool isHeaderOws(char ch)
+{
+    return ch == ' ' || ch == '\t';
 }
 
 
@@ -466,7 +517,7 @@ static int hasValue(const char *existVal, int existValLen, const char *val,
         if (memcmp(p, val, valLen) == 0)
         {
             const char *p1 = p + valLen;
-            while(p1 < pEnd && isspace(*p1))
+            while(p1 < pEnd && isHeaderOws(*p1))
                 ++p1;
             if (p1 == pEnd || *p1 == ',')
                 return 1;
@@ -475,7 +526,7 @@ static int hasValue(const char *existVal, int existValLen, const char *val,
         if (p)
         {
             ++p;
-            while(p < pEnd && isspace(*p))
+            while(p < pEnd && isHeaderOws(*p))
                 ++p;
         }
         else
@@ -519,7 +570,7 @@ lsxpack_header *HttpRespHeaders::getExistKv(INDEX index,
 int HttpRespHeaders::add(INDEX headerIndex, const char *pName, unsigned nameLen,
                          const char *pVal, unsigned int valLen, int method)
 {
-    if ((headerIndex > H_HEADER_END))
+    if ((int)headerIndex < 0 || headerIndex > H_HEADER_END)
         return -1;
 
     int kvOrderNum = -1;
@@ -533,6 +584,12 @@ int HttpRespHeaders::add(INDEX headerIndex, const char *pName, unsigned nameLen,
             nameLen = getNameLen(headerIndex);
         }
     }
+    if (!isRespHeaderNameValid(pName, nameLen)
+        || !isRespHeaderValueValid(pVal, valLen))
+        return LS_FAIL;
+    if (pVal == NULL)
+        pVal = "";
+
     if (headerIndex == H_HEADER_END)   // || headerIndex == H_UNKNOWN )
     {
         if (nameLen <= 0)
@@ -629,6 +686,10 @@ int HttpRespHeaders::add(INDEX headerIndex, const char *pName, unsigned nameLen,
 int HttpRespHeaders::add(const char *pName, int nameLen, const char *pVal,
                          unsigned int valLen, int method)
 {
+    if (nameLen <= 0
+        || !isRespHeaderNameValid(pName, nameLen)
+        || !isRespHeaderValueValid(pVal, valLen))
+        return LS_FAIL;
     INDEX headerIndex = getIndex(pName, nameLen);
     return add(headerIndex, pName, nameLen, pVal, valLen, method);
 
@@ -638,7 +699,8 @@ int HttpRespHeaders::add(const char *pName, int nameLen, const char *pVal,
 //This will only append value to the last item
 int HttpRespHeaders::appendLastVal(const char *pVal, int valLen)
 {
-    if (m_hLastHeaderKVPairIndex == -1 || valLen <= 0)
+    if (m_hLastHeaderKVPairIndex == -1 || valLen <= 0
+        || !isRespHeaderValueValid(pVal, valLen))
         return -1;
 
     assert(m_hLastHeaderKVPairIndex < m_lsxpack.size());
@@ -755,7 +817,7 @@ char *HttpRespHeaders::getContentTypeHeader(int &len)
 //The below calling will not maintance the kvpaire when regular case
 int HttpRespHeaders::parseAdd(const char *pStr, int len, int method)
 {
-    if (!pStr)
+    if (!pStr || len < 0)
         return -1;
     //When SPDY format, we need to parse it and add one by one
     const char *pName = NULL;
@@ -774,20 +836,23 @@ int HttpRespHeaders::parseAdd(const char *pStr, int len, int method)
                         pBEnd - pLineBegin);
         if (pLineEnd == NULL)
             pLineEnd = pBEnd;
+        const char *pNextLine = pLineEnd < pBEnd ? pLineEnd + 1 : pBEnd;
+        if (pLineEnd > pLineBegin && pLineEnd[-1] == '\r')
+            --pLineEnd;
 
         pMark = (const char *)memchr(pLineBegin, ':', pLineEnd - pLineBegin);
         if (pMark != NULL)
         {
             pName = pLineBegin;
             pVal = pMark + 1;
-            while (pMark > pLineBegin && isspace(*(pMark - 1)))
+            while (pMark > pLineBegin && isHeaderOws(*(pMark - 1)))
                 --pMark;
             nameLen = pMark - pLineBegin; //Should - 1 to remove the ':' position
-            pLineBegin = pLineEnd + 1;
+            pLineBegin = pNextLine;
 
-            while (pVal < pLineEnd && isspace(*(pLineEnd - 1)))
+            while (pVal < pLineEnd && isHeaderOws(*(pLineEnd - 1)))
                 --pLineEnd;
-            while (pVal < pLineEnd && isspace(*pVal))
+            while (pVal < pLineEnd && isHeaderOws(*pVal))
                 ++pVal;
             valLen = pLineEnd - pVal;
 
@@ -796,7 +861,7 @@ int HttpRespHeaders::parseAdd(const char *pStr, int len, int method)
                 return -1;
         }
         else
-            pLineBegin = pLineEnd + 1;
+            pLineBegin = pNextLine;
     }
     return 0;
 }

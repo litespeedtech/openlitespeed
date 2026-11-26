@@ -103,7 +103,7 @@ class LshttpdMain
                                         int len);
     int guessCommonServerRoot();
     int getServerRoot(int argc, char *argv[]);
-    void changeOwner();
+    int changeOwner();
     void gracefulRestart();
     int  checkRestartReq();
     int  clearToStopApp();

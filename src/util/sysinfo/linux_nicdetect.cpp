@@ -32,7 +32,7 @@ struct ifi_info *parse_proc_net()
     struct ifi_info   *ifi, *ifihead, **ifipnext;
     int fd;
     char achBuf[8192];
-    fd = ls_fio_open("/proc/net/if_inet6", O_RDONLY, 0644);
+    fd = ls_fio_open("/proc/net/if_inet6", O_RDONLY | O_NONBLOCK, 0644);
     if (fd == -1)
         return NULL;
     int ret, total = 0;

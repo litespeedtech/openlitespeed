@@ -19,6 +19,7 @@
 #define LS_FILEIO_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 
@@ -28,6 +29,7 @@ extern "C" {
 
 int ls_fio_creat(const char *pathname, mode_t mode);
 int ls_fio_open(const char *pathname, int flags, mode_t mode);
+FILE *ls_fio_fopen_for_read(const char *pathname, const char *mode);
 
 int ls_fio_close(int fd);
 int ls_fio_read(int fd, void *pBuf, int len);

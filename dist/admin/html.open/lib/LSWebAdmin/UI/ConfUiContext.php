@@ -126,7 +126,7 @@ class ConfUiContext
 
     /**
      * Whether the config being rendered is read-only. Decided per config root
-     * (include-bearing DirectAdmin server/vhost config is read-only; include-free
+     * (include-bearing server/vhost config is read-only; include-free
      * admin config stays editable), falling back to the legacy process-global.
      */
     public function IsConfReadOnly()

@@ -31,6 +31,13 @@ if(UNIX AND OLS_NODE_EXECUTABLE)
             ${CMAKE_SOURCE_DIR}/dist/fcgi-bin/lsnode.js
             ${CMAKE_SOURCE_DIR}/dist/fcgi-bin/lsnodesm.js)
     set_tests_properties(node_runner_regressions PROPERTIES TIMEOUT 45)
+
+    add_test(NAME node_runner_idle_exit
+        COMMAND ${OLS_NODE_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/nodejsrunneridletest.js
+            ${CMAKE_SOURCE_DIR}/dist/fcgi-bin/lsnode.js
+            ${CMAKE_SOURCE_DIR}/dist/fcgi-bin/lsnodesm.js)
+    set_tests_properties(node_runner_idle_exit PROPERTIES TIMEOUT 45)
 endif()
 
 # The unit-test binaries link every module statically (prelinkedmods) and never
@@ -82,6 +89,7 @@ set(OLS_UNITTEST_LIGHT_SRCS
    util/accesscontroltest.cpp
    util/loopbuftest.cpp
    util/logfiletest.cpp
+   util/pidfiletest.cpp
    util/stringmaptest.cpp
    util/partitioninfotest.cpp
    util/gmaptest.cpp
@@ -128,7 +136,11 @@ set(OLS_UNITTEST_FULL_SRCS
    extensions/cgidauthtest.cpp
    extensions/rootchecktest.cpp
    extensions/extworkerconfigtest.cpp
-   h2/unpackedheaderstest.cpp
+   extensions/extconntest.cpp
+   extensions/proxyconntest.cpp
+    h2/h2connbasetest.cpp
+    h2/h2connectiontest.cpp
+    h2/unpackedheaderstest.cpp
    http/httpiptogeo2test.cpp
    http/expirestest.cpp
    http/rewritetest.cpp
@@ -140,6 +152,7 @@ set(OLS_UNITTEST_FULL_SRCS
    http/httpmimetest.cpp
    http/multipartbodyguardtest.cpp
    http/httpcgitooltest.cpp
+   http/staticfilecachedatatest.cpp
    http/httpsessiontest.cpp
    http/earlyhintstest.cpp
    http/chunkostest.cpp
@@ -148,6 +161,7 @@ set(OLS_UNITTEST_FULL_SRCS
    http/ntwkiolinktest.cpp
    http/httpvhostlisttest.cpp
    http/htauthtest.cpp
+   http/autoindextest.cpp
    http/httpreqtest.cpp
    http/httpreqheaderstest.cpp
    http/httpbuftest.cpp
@@ -159,6 +173,7 @@ set(OLS_UNITTEST_FULL_SRCS
    lsiapi/lsiapihookstest.cpp
    lsiapi/envhandler.cpp
    lsiapi/moduleconf.cpp
+   quic/quicenginetest.cpp
    security/parserregression.cpp
 )
 
@@ -380,7 +395,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_options(extensions_cgidcopytest PRIVATE
         -ffunction-sections -fdata-sections -Wno-unused-function)
     target_link_libraries(extensions_cgidcopytest
-        -Wl,--gc-sections -Wl,--wrap=malloc -Wl,--wrap=getpwuid -Wl,--wrap=stat)
+        -Wl,--gc-sections -Wl,--wrap=malloc -Wl,--wrap=getpwuid
+        -Wl,--wrap=getpwuid_r -Wl,--wrap=initgroups -Wl,--wrap=setgroups
+        -Wl,--wrap=stat)
     add_test(NAME extensions_cgidcopytest COMMAND extensions_cgidcopytest)
     set_tests_properties(extensions_cgidcopytest PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 30

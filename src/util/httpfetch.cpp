@@ -539,10 +539,13 @@ int HttpFetch::connectSSL()
                      getLoggerId());
             endReq(ret);
         }
-        else if (errno == EIO)
-            LS_DBG_M(m_pLogger, "HttpFetch[%d]:: SSL_connect() failed!: %s",
-                    getLoggerId(), SslError().what());
-
+        else if (errno == EIO || errno == ECONNRESET)
+        {
+            LS_ERROR(m_pLogger, "HttpFetch[%d]:: SSL_connect() failed!: errno: %d,  %s",
+                    getLoggerId(), errno, SslError().what());
+            ret = ERROR_SOCKET_ERROR;
+            endReq(ERROR_SOCKET_ERROR);
+        }
         break;
     }
 

@@ -371,7 +371,7 @@ int SslUtil::loadPemWithMissingDash(const char *pFile, char *buf, int bufLen,
     char *pEnd, *p;
     struct stat st;
 
-    fd = open(pFile, O_RDONLY);
+    fd = open(pFile, O_RDONLY | O_NONBLOCK);
     if (fd < 0)
         return -1;
 

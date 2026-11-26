@@ -397,8 +397,11 @@ char *ConfigCtx::getExpandedTag(const XmlNode *pNode,
 
 int ConfigCtx::getValidFile(char *dest, const char *file, const char *desc)
 {
+    struct stat st;
     if ((getAbsoluteFile(dest, file) != 0)
-        || access(dest, F_OK) != 0)
+        || access(dest, F_OK) != 0
+        || stat(dest, &st) != 0
+        || S_ISFIFO(st.st_mode))
     {
         LS_ERROR(INVAL_PATH, desc,  dest);
         return LS_FAIL;
@@ -410,13 +413,16 @@ int ConfigCtx::getValidFile(char *dest, const char *file, const char *desc)
 
 int ConfigCtx::getValidPath(char *dest, const char *path, const char *desc)
 {
+    struct stat st;
     if (getAbsolutePath(dest, path) != 0)
     {
         LS_WARN(INVAL_PATH, desc,  path);
         return LS_FAIL;
     }
 
-    if (access(dest, F_OK) != 0)
+    if (access(dest, F_OK) != 0
+        || stat(dest, &st) != 0
+        || S_ISFIFO(st.st_mode))
     {
         LS_WARN(INACCESSIBLE_PATH, desc,  dest);
         return LS_FAIL;

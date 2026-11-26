@@ -137,13 +137,13 @@ class FileThrottleStore
     /**
      * Atomically apply a mutation to the per-(ip, bucket) state file.
      *
-     * Holds an exclusive flock on a dedicated lockfile across the entire
+     * Holds an exclusive flock on a stable striped lockfile across the entire
      * read-modify-write window. This serializes concurrent failure-record
      * updates so a burst of failed login attempts from the same IP can't
      * lose a failure increment to a clobbering write.
      *
-     * The lock is on a separate `.lock` sibling rather than the state
-     * file itself, so the existing atomic-rename write path stays intact.
+     * The lock is separate from the state file, so the existing atomic-rename
+     * write path stays intact. Hash collisions only serialize unrelated IPs.
      *
      * Without the lock, two concurrent recordFailure calls can each load
      * the same baseline counter, increment to N+1, and both write — the
@@ -163,7 +163,7 @@ class FileThrottleStore
             return false;
         }
 
-        $lockPath = $this->filePath($ip, $bucket) . '.lock';
+        $lockPath = $this->lockPath($this->filePath($ip, $bucket), 'state');
         $lockFp = @fopen($lockPath, 'c');
         if ($lockFp === false) {
             error_log('[WebAdmin Console] Failed to open throttle lock file: ' . $lockPath);
@@ -216,14 +216,55 @@ class FileThrottleStore
     public function delete($ip, $bucket)
     {
         $file = $this->filePath($ip, $bucket);
-        $lock = $file . '.lock';
-        if (file_exists($lock)) {
-            @unlink($lock);
+        if (!$this->ensureDir()) {
+            return false;
         }
-        if (file_exists($file)) {
-            return @unlink($file);
+        $lockPath = $this->lockPath($file, 'state');
+        $fp = @fopen($lockPath, 'c');
+        if ($fp === false) {
+            return false;
         }
-        return true;
+        @chmod($lockPath, 0600);
+        if (!@flock($fp, LOCK_EX)) {
+            fclose($fp);
+            return false;
+        }
+        clearstatcache(true, $file);
+        $result = !file_exists($file) || @unlink($file);
+        flock($fp, LOCK_UN);
+        fclose($fp);
+        return $result;
+    }
+
+    /** Serialize a complete login check and password verification per IP. */
+    public function withLoginLock($ip, callable $callback)
+    {
+        if (!$this->ensureDir()) {
+            return false;
+        }
+        $path = $this->lockPath($this->filePath($ip, 'login'), 'attempt');
+        $fp = @fopen($path, 'c');
+        if ($fp === false) {
+            return false;
+        }
+        @chmod($path, 0600);
+        if (!@flock($fp, LOCK_EX)) {
+            fclose($fp);
+            return false;
+        }
+        try {
+            return call_user_func($callback);
+        } finally {
+            flock($fp, LOCK_UN);
+            fclose($fp);
+        }
+    }
+
+    private function lockPath($file, $kind)
+    {
+        // A bounded set of permanent locks avoids both inode-splitting races
+        // and one persistent lock file per address. Collisions only serialize.
+        return $this->dir . '/.' . $kind . '-' . substr(sha1(basename($file)), 0, 2) . '.lock';
     }
 
     /**
@@ -254,10 +295,10 @@ class FileThrottleStore
                 continue;
             }
 
-            // Process .json throttle files and their .lock siblings.
+            // Lock files must remain in place: unlinking an open lock file
+            // would allow a second process to lock a different inode.
             $isJson = (substr($entry, -5) === '.json');
-            $isLock = (substr($entry, -5) === '.lock');
-            if (!$isJson && !$isLock) {
+            if (!$isJson) {
                 continue;
             }
 
@@ -266,14 +307,20 @@ class FileThrottleStore
                 continue;
             }
 
-            $mtime = @filemtime($path);
-            if ($mtime !== false && ($now - $mtime) > $maxAge) {
-                if (@unlink($path)) {
-                    if ($isJson) {
-                        $cleaned++;
-                    }
-                }
+            $lockPath = $this->lockPath($path, 'state');
+            $fp = @fopen($lockPath, 'c');
+            if ($fp === false || !@flock($fp, LOCK_EX)) {
+                if ($fp !== false) fclose($fp);
+                continue;
             }
+            @chmod($lockPath, 0600);
+            clearstatcache(true, $path);
+            $mtime = @filemtime($path);
+            if ($mtime !== false && ($now - $mtime) > $maxAge && @unlink($path)) {
+                $cleaned++;
+            }
+            flock($fp, LOCK_UN);
+            fclose($fp);
         }
 
         closedir($handle);

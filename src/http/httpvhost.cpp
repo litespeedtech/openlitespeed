@@ -270,7 +270,6 @@ HttpVHost::HttpVHost(const char *pHostName)
     , m_pAwstats(NULL)
     , m_sName(pHostName)
     , m_sAdminEmails("")
-    , m_sAutoIndexURI("/_autoindex/default.php")
     , m_acme(0)
     , m_fileSsl(0)
     , m_parentSsl(0)
@@ -721,6 +720,13 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
 
         lstrncpy(achRealPath + locLen, missLoc.c_str(), sizeof(achRealPath) - locLen);
 
+        if (access(achRealPath, F_OK) != 0)
+        {
+            LS_DBG_L(ConfigCtx::getCurConfigCtx(), "path %s not accessible.",
+                     achRealPath);
+            break;
+        }
+
         HttpContext *pContext0 = addContext(missURI.c_str(), HandlerType::HT_NULL,
                               achRealPath, NULL, 1);
         LS_DBG_H(ConfigCtx::getCurConfigCtx(), "Tried to add new context: "
@@ -729,19 +735,7 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
         if (pContext0 == NULL)
             break;
 
-        if (access(achRealPath, F_OK) != 0)
-        {
-            pContext0->setConfigBit2(BIT2_NULL_CONTEXT, 1);
-
-            LS_DBG_L(ConfigCtx::getCurConfigCtx(),
-                     "path %s not accessible, added null context %p.",
-                     achRealPath, pContext0);
-
-
-
-
-            break;
-        }
+        pContext0->setConfigBit2(BIT2_AUTO_CONTEXT, 1);
 
         pContext0->inherit(pContext);
         pContext = pContext0;
@@ -1115,10 +1109,15 @@ int HttpVHost::configSecurity(const XmlNode *pVhConfNode)
 int HttpVHost::setAuthCache(const XmlNode *pNode,
                             HashDataCache *pAuth)
 {
-    int timeout = ConfigCtx::getCurConfigCtx()->getLongValue(pNode, "expire",
-                  0, LONG_MAX, 60);
+    // WebAdmin and the shipped configs write "cacheTimeout"; "expire" is the
+    // key older builds read, so it is still accepted when that is absent.
+    const char *pTimeoutTag = "cacheTimeout";
+    if (pNode && !pNode->getChildValue(pTimeoutTag))
+        pTimeoutTag = "expire";
+    int timeout = ConfigCtx::getCurConfigCtx()->getLongValue(pNode,
+                  pTimeoutTag, 0, INT_MAX, 60);
     int maxSize = ConfigCtx::getCurConfigCtx()->getLongValue(pNode,
-                  "maxCacheSize", 0, LONG_MAX, 1024);
+                  "maxCacheSize", 0, INT_MAX, 1024);
     pAuth->setExpire(timeout);
     pAuth->setMaxSize(maxSize);
     return 0;
@@ -1402,31 +1401,19 @@ const XmlNode *HttpVHost::configIndex(const XmlNode *pVhConfNode,
     }
 
     getRootContext().configAutoIndex(pNode);
+
+    //Only expose the customizable static assets; the old PHP application is
+    //neither installed nor mapped, including on upgraded installations.
+    char assetURI[] = "/_autoindex/assets/";
+    HttpContext *assets = configContext(assetURI, HandlerType::HT_NULL,
+                            "$SERVER_ROOT/share/autoindex/assets/", NULL, 1);
+    if (assets)
+    {
+        assets->enableScript(0);
+        assets->setAutoIndex(0);
+        assets->setAutoIndexOff(1);
+    }
     return pNode;
-}
-
-
-int HttpVHost::configIndexFile(const XmlNode *pVhConfNode,
-                               const StringList *pStrList, const char *strIndexURI)
-{
-    const XmlNode *pNode = configIndex(pVhConfNode, pStrList);
-    const char *pUSTag = pNode->getChildValue("autoIndexURI");
-    if (pUSTag)
-        if (*pUSTag != '/')
-        {
-            LS_ERROR(ConfigCtx::getCurConfigCtx(),
-                     "Invalid AutoIndexURI, must be started with a '/'");
-            pUSTag = NULL;
-        }
-    setAutoIndexURI((pUSTag) ? pUSTag : strIndexURI);
-
-    char achURI[] = "/_autoindex/";
-    HttpContext *pContext = configContext(achURI , HandlerType::HT_NULL,
-                                          "$SERVER_ROOT/share/autoindex/", NULL, 1);
-    if (pContext == NULL)
-        return LS_FAIL;
-    pContext->enableScript(1);
-    return 0;
 }
 
 
@@ -1595,28 +1582,40 @@ HttpContext *HttpVHost::configContext(const char *pUri, int type,
 }
 
 static int buildUdsSocket(char *buf, int max_len, const char *pVhostName,
-                          const char *pAppName)
+                          const char *pAppName, int uid = -1)
 {
-    char *p = buf;
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/')
+        --rootLen;
+    int prefixLen;
+    if (uid >= 0)
+        prefixLen = snprintf(buf, max_len, "uds:/%.*s/extapp-sock/%d/",
+                             rootLen, root, uid);
+    else
+        prefixLen = snprintf(buf, max_len, "uds:/%.*s/extapp-sock/",
+                             rootLen, root);
+    if (prefixLen < 0 || prefixLen >= max_len - 7)
+        return -1;
+    char *p = buf + prefixLen;
     int vhost_len = strlen(pVhostName);
     int app_name_len = strlen(pAppName);
-    if (vhost_len + app_name_len > max_len - 24 - 1)
-        vhost_len = max_len - 24 - app_name_len - 1;
-    memcpy(p, "uds://tmp/lshttpd/", 18);
-    p += 18;
+    int available = max_len - prefixLen - 1 - 5 - 1;
+    if (vhost_len + app_name_len > available)
+        vhost_len = available - app_name_len;
     if (vhost_len < 0)
-        app_name_len += vhost_len;
-    else
     {
-        memcpy(p, pVhostName, vhost_len);
-        p += vhost_len;
+        app_name_len += vhost_len;
+        vhost_len = 0;
     }
+    memcpy(p, pVhostName, vhost_len);
+    p += vhost_len;
     *p++ = ':';
     memcpy(p, pAppName, app_name_len);
     p += app_name_len;
     memcpy(p, ".sock", 6);
     p += 5;
-    for (char *p1 = &buf[18]; *p1; ++p1)
+    for (char *p1 = buf + prefixLen; *p1; ++p1)
     {
         if (*p1 == '/')
             *p1 = '_';
@@ -1778,7 +1777,8 @@ LocalWorker *HttpVHost::addRailsApp(const char *pAppName, const char *appPath,
     lstrncpy(&achFileName[pathLen], "tmp/sockets", sizeof(achFileName) - pathLen);
     //if ( access( achFileName, W_OK ) == -1 )
     {
-        buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName);
+        if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName) == -1)
+            return NULL;
     }
     //else
     //{
@@ -1990,7 +1990,8 @@ LocalWorker *HttpVHost::addPythonApp(const char *pAppName, const char *appPath,
     if (pWorker)
         return pWorker;
     pWorker = (LocalWorker *) ExtAppRegistry::addApp(EA_LSAPI, achAppName);
-    buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName);
+    if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName) == -1)
+        return NULL;
     pWorker->setURL(achName);
 
     if (!pBinPath || *pBinPath == 0x00)
@@ -2211,6 +2212,12 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
         return NULL;
     }
 
+    // Bun cannot accept() on an inherited fd; it binds its own socket and
+    // LiteSpeed connects by path. Detect it from the runtime binary name.
+    const char *pBinBase = pBinPath ? strrchr(pBinPath, '/') : NULL;
+    pBinBase = pBinBase ? pBinBase + 1 : pBinPath;
+    int is_bun = (pBinBase && strncmp(pBinBase, "bun", 3) == 0);
+
     LocalWorker *pWorker;
     char achAppName[1024];
     char achName[MAX_PATH_LEN];
@@ -2223,7 +2230,9 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
     lstrncpy(&achFileName[pathLen], "tmp/sockets", sizeof(achFileName) - pathLen);
     //if ( access( achFileName, W_OK ) == -1 )
     {
-        buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, this->getName(), pAppName);
+        if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, this->getName(),
+                           pAppName, is_bun ? getUid() : -1) == -1)
+            return NULL;
     }
     //else
     //{
@@ -2266,6 +2275,20 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
     if (maxIdle < DETACH_MODE_MIN_MAX_IDLE)
         maxIdle = DETACH_MODE_MIN_MAX_IDLE;
     setDetachedAppEnv(config.getEnv(), maxIdle);
+
+    // Bun cannot accept() on the listening socket inherited as fd 0, so let it
+    // bind its own socket (in the per-uid dir set above) and have LiteSpeed
+    // connect by path. LSNODE_BIND_SOCKET tells the runner to listen on the
+    // path, not fd 0.
+    if (is_bun)
+    {
+        config.setAppBindSocket(1);
+        config.setInstances(1);     // only one process may bind the socket
+        config.addEnv("LSNODE_BIND_SOCKET=1");
+        LS_NOTICE("[%s] Bun runtime detected for [%s], the application will "
+                  "bind its own socket [%s].", TmpLogId::getLogId(), pAppName,
+                  config.getServerAddr().getUnix());
+    }
 
     achFileName[pathLen] = 0;
     snprintf(achName, MAX_PATH_LEN, "LS_STDERR_LOG=%s/log/stderr.log",
@@ -3500,9 +3523,7 @@ int HttpVHost::config(const XmlNode *pVhConfNode, int is_uid_set)
 
     LS_DBG_L("[VHost: %s] config acme: %p\n", getName(), p0);
 
-    configIndexFile(pVhConfNode,
-                    (&HttpServer::getInstance())->getIndexFileList(),
-                    MainServerConfig::getInstance().getAutoIndexURI());
+    configIndex(pVhConfNode, HttpServer::getInstance().getIndexFileList());
 
     p0 = pVhConfNode->getChild("customErrorPages", 1);
     if (p0)

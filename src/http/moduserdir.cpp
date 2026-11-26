@@ -26,7 +26,7 @@
 #include <sys/types.h>
 
 ModUserdir::ModUserdir()
-    : m_disabled(0)
+    : m_disabled(-1)
     , m_mode(0)
     , m_wildcard(0)
 {

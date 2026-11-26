@@ -85,6 +85,24 @@ public:
     void recycleStream(H2StreamBase *stream);
 
     static HioHandler *get();
+    static int decodeH2cSettings(const char *encoded, int encodedLen,
+                                 AutoBuf &decoded);
+
+#ifdef RUN_TEST
+    int testDecodeHeaders(uint32_t id, unsigned char *src, int length,
+                          unsigned char flags)
+    {   return decodeHeaders(id, src, length, flags);   }
+    void testSetServerMaxStreams(int limit)
+    {   m_iServerMaxStreams = limit;   }
+    int testDoGoAway(H2ErrorCode error)
+    {   return doGoAway(error);   }
+    bool testIsGoingAway() const
+    {   return m_h2flag & H2_CONN_FLAG_GOAWAY;   }
+    unsigned char testGetDecodedHeaderFlags() const
+    {   return m_testDecodedHeaderFlags;   }
+    int testVerifyStreamId(uint32_t id)
+    {   return verifyStreamId(id);   }
+#endif
 
 protected:
     virtual void disableHttp2ByIp();
@@ -102,12 +120,16 @@ private:
     ssize_t directBuffer(const char *data, size_t size);
     int appendSendfileOutput(int fd, off_t off, int size);
 
-    int decodeReqHdrData(H2Stream *pStream, const unsigned char *pSrc,
+    int decodeReqHdrData(LogSession *logSession, const unsigned char *pSrc,
                          const unsigned char *bufEnd, UpkdHdrBuilder *builder);
     int encodeRespHeaders(H2Stream *stream, HttpRespHeaders *pRespHeaders,
                           unsigned char *buf, int maxSize);
 
 private:
+
+#ifdef RUN_TEST
+    unsigned char m_testDecodedHeaderFlags;
+#endif
 
     LS_NO_COPY_ASSIGN(H2Connection);
 };

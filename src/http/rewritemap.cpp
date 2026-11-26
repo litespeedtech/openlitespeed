@@ -70,7 +70,7 @@ KeyData *RewriteMapFile::newEmptyData(const char *pKey, int len)
 
 RewriteMap::RewriteMap()
     : m_type(0)
-    , m_loadTime(0)
+    , m_iStoreGen(-1)
     , m_pStore(NULL)
 {
 }
@@ -126,7 +126,7 @@ int RewriteMap::reloadFromStore()
     while ((pData = m_pStore->getNext()) != NULL)
         insert(pData->getKey(), pData);
     m_pStore->close();
-    m_loadTime = time(NULL);
+    m_iStoreGen = m_pStore->getGeneration();
     return 0;
 }
 
@@ -146,7 +146,7 @@ int RewriteMap::lookup(const char *pKey, int keyLen, char *pValue,
 {
     if (m_type <= TYPE_RND)
     {
-        if (m_pStore->isStoreChanged(m_loadTime))
+        if (m_pStore->isStoreChanged(m_iStoreGen))
             reloadFromStore();
         RewriteMapData *pData = (RewriteMapData *)getData(pKey);
         if (!pData)

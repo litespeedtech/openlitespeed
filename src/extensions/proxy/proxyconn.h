@@ -65,7 +65,12 @@ class ProxyConn : public ExtConn
 
     int         readvSsl(const struct iovec *vector, const struct iovec *pEnd);
     void        setSSLAgain();
-    int         addForwardedFor(const char *pBegin);
+    int         addForwardedFor();
+    bool        hasPendingResponseData();
+
+#ifdef RUN_TEST
+    friend class ProxyConnTest;
+#endif
 
 protected:
     virtual int doRead();

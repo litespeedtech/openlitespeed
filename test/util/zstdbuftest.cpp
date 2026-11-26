@@ -19,9 +19,12 @@
 
 #ifdef USE_ZSTD
 
+//for ZSTD_getFrameHeader(); libzstd is linked statically
+#define ZSTD_STATIC_LINKING_ONLY
 #include <util/zstdbuf.h>
 #include <util/vmembuf.h>
 #include "unittest-cpp/UnitTest++.h"
+#include <string.h>
 
 
 TEST(ZstdBufTest_testZstdFile)
@@ -67,6 +70,46 @@ TEST(ZstdBufTest_testZstdFile)
     CHECK(0 == zstdBuf.endStream());
     zstdFile.exactSize();
     zstdFile.close();
+}
+
+
+TEST(ZstdBufTest_httpWindowLimit)
+{
+    char achBuf[8192];
+    memset(achBuf, 'x', sizeof(achBuf));
+    for (int level = 19; level <= 22; ++level)
+    {
+        VMemBuf buf;
+        CHECK(0 == buf.set(VMBUF_MALLOC, 8192));
+        ZstdBuf zstdBuf;
+        CHECK(0 == zstdBuf.init(ZstdBuf::COMPRESSOR_COMPRESS, level));
+        zstdBuf.setCompressCache(&buf);
+        //cover the window setting on both the init and reset paths
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass)
+            {
+                buf.rewindReadBuf();
+                buf.rewindWriteBuf();
+                CHECK(0 == zstdBuf.reset());
+            }
+            CHECK(0 == zstdBuf.beginStream());
+            CHECK((int)sizeof(achBuf) == zstdBuf.write(achBuf, sizeof(achBuf)));
+            CHECK(0 == zstdBuf.endStream());
+
+            size_t size;
+            const char *pFrame = buf.getReadBuffer(size);
+            ZSTD_frameHeader header;
+            CHECK(0 == ZSTD_getFrameHeader(&header, pFrame, size));
+            //RFC 9659 section 3
+            CHECK(header.windowSize <= (1ULL << 23));
+
+            char achOut[sizeof(achBuf)];
+            CHECK(sizeof(achOut) == ZSTD_decompress(achOut, sizeof(achOut),
+                                                    pFrame, size));
+            CHECK(memcmp(achOut, achBuf, sizeof(achBuf)) == 0);
+        }
+    }
 }
 
 #endif

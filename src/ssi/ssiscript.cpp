@@ -617,7 +617,7 @@ int SsiScript::parse(SsiTagConfig *pConfig, const char *pScriptPath)
     struct stat st;
     int fd;
     int ret = 0;
-    fd = ls_fio_open(pScriptPath, O_RDONLY, 0644);
+    fd = ls_fio_open(pScriptPath, O_RDONLY | O_NONBLOCK, 0644);
     if (fd == -1)
     {
         LS_ERROR("[%s] Failed to open SSI script: %s",

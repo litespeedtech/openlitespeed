@@ -438,8 +438,8 @@ class ConfigActionService
                 }
 
                 // Skip index/identity fields that just echo the entry ref.
-                // These show as "(empty) -> lsphp" when the ref is already
-                // "lsphp" in the audit target — not a real change.  Only
+                // These show as "(empty) -> <ref>" when the value already equals
+                // the entry ref in the audit target — not a real change.  Only
                 // include them when both old and new are non-empty (a rename).
                 if ($normOld === '' && $entryRef !== '' && $normNew === $entryRef) {
                     continue;

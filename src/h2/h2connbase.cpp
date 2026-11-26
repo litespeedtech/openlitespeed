@@ -66,6 +66,8 @@ H2ConnBase::H2ConnBase()
     , m_iServerMaxStreams(100)
     , m_iStreamOutInitWindowSize(H2_FCW_INIT_SIZE)
     , m_iPeerMaxFrameSize(H2_DEFAULT_DATAFRAME_SIZE)
+    , m_hpackEncMinCapacity(UINT32_MAX)
+    , m_hpackEncCapacity(UINT32_MAX)
 {
     LS_ZERO_FILL(m_uiLastStreamId, m_curH2Header);
     lshpack_dec_init(&m_hpack_dec);
@@ -87,14 +89,20 @@ int H2ConnBase::init()
 {
     m_iCurDataOutWindow = H2_FCW_INIT_SIZE;
     m_uiLastStreamId = 0;
+    m_uiHeaderStreamId = 0;
     m_current = NULL;
     m_iStreamOutInitWindowSize = H2_FCW_INIT_SIZE;
     m_iDataInWindow = H2_FCW_INIT_SIZE;
     m_iCurDataInWindow = H2_FCW_INIT_SIZE;
     m_iServerMaxStreams = 100;
+    m_hpackEncMinCapacity = UINT32_MAX;
+    m_hpackEncCapacity = UINT32_MAX;
     m_tmIdleBegin = 0;
     m_uiShutdownStreams = 0;
+    m_uiPeerResetStreams = 0;
     m_iCurrentFrameRemain = -H2_FRAME_HEADER_SIZE;
+    m_iControlFrames = 0;
+    m_headerFlags = 0;
     return 0;
 }
 
@@ -167,6 +175,8 @@ int H2ConnBase::parseFrame()
                 break;
             if ((ret = processFrame(&m_curH2Header)) != LS_OK)
                 return ret;
+            if (m_h2flag & H2_CONN_FLAG_GOAWAY)
+                return LS_FAIL;
             if (m_iCurrentFrameRemain > 0)
                 m_bufInput.pop_front(m_iCurrentFrameRemain);
             m_iCurrentFrameRemain = -H2_FRAME_HEADER_SIZE;
@@ -256,7 +266,19 @@ int H2ConnBase::processInput()
         doGoAway(err);
         return LS_FAIL;
     }
-    return 0;
+    return checkControlFrameRate();
+}
+
+
+int H2ConnBase::checkControlFrameRate()
+{
+    if (m_iControlFrames <= MAX_CONTROL_FRAMES_RATE)
+        return LS_OK;
+
+    LS_INFO(getLogSession(), "HTTP/2 control frame rate exceeded (%u), "
+            "close connection.", m_iControlFrames);
+    doGoAway(H2_ERROR_PROTOCOL_ERROR);
+    return LS_FAIL;
 }
 
 
@@ -280,7 +302,7 @@ int H2ConnBase::onReadEx2()
             if (n == -1)
                 break;
             else if (n == 0)
-                return total;
+                return checkControlFrameRate() == LS_OK ? total : LS_FAIL;
             m_bufInput.used(n);
             total += n;
             if (processInput() == LS_FAIL)
@@ -307,7 +329,7 @@ int H2ConnBase::onReadEx2()
                 total += ret;
             }
             else if (ret == 0)
-                return total;
+                return checkControlFrameRate() == LS_OK ? total : LS_FAIL;
             else
                 break;
         }
@@ -320,7 +342,7 @@ int H2ConnBase::onReadEx2()
             }
             if (m_bufInput.empty() && m_bufInput.capacity() > 4096)
                 m_bufInput.reserve(4096);
-            return 0;
+            return checkControlFrameRate();
         }
     }
     suspendRead();
@@ -376,6 +398,7 @@ int H2ConnBase::processFrame(H2FrameHeader *pHeader)
     case H2_FRAME_GREASE6:
     case H2_FRAME_GREASE7:
     default:
+        ++m_iControlFrames;
         break;
     }
     return 0;
@@ -411,6 +434,7 @@ int H2ConnBase::processPriorityFrame(H2FrameHeader *pHeader)
         return LS_FAIL;
 
     }
+    ++m_iControlFrames;
     if (processPriority(pHeader->getStreamId()))
         return H2_ERROR_PROTOCOL_ERROR;
 
@@ -435,7 +459,24 @@ static inline uint32_t beReadUint32(const unsigned char *p)
 }
 
 
-int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
+static inline bool isValidClientDataStreamId(uint32_t id, uint32_t lastId)
+{
+    return id != 0 && (id & 1) != 0 && id <= lastId;
+}
+
+
+int H2ConnBase::validateDataFrameHeader(H2FrameHeader *pHeader)
+{
+    if (!isValidClientDataStreamId(pHeader->getStreamId(), m_uiLastStreamId))
+        return LS_FAIL;
+    if (pHeader->getLength() == 0
+        && !(pHeader->getFlags() & H2_CTRL_FLAG_FIN))
+        ++m_iControlFrames;
+    return LS_OK;
+}
+
+
+int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader, bool sendAck)
 {
     //process each setting ID/value pair
     static const char *cpEntryNames[] =
@@ -467,6 +508,9 @@ int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
         return 0;
     }
 
+    if (sendAck)
+        ++m_iControlFrames;
+
     if (pHeader->getFlags() & H2_FLAG_ACK)
     {
         if (iEntries != 0)
@@ -490,7 +534,7 @@ int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
         }
     }
 
-    int32_t   windowsSizeDiff = 0;
+    int32_t newStreamWindowSize = m_iStreamOutInitWindowSize;
     unsigned char p[6];
     for (int i = 0; i < iEntries; i++)
     {
@@ -505,12 +549,12 @@ int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
         {
         case H2_SETTINGS_HEADER_TABLE_SIZE:
             if (iEntryValue > MAX_HEADER_TABLE_SIZE)
-            {
-                LS_DBG_L(getLogSession(), "HEADER_TABLE_SIZE value is invalid, %d.",
-                         iEntryValue);
-                return LS_FAIL;
-            }
-            lshpack_dec_set_max_capacity(&m_hpack_dec, iEntryValue);
+                iEntryValue = MAX_HEADER_TABLE_SIZE;
+            lshpack_enc_set_max_capacity(&m_hpack_enc, iEntryValue);
+            if (m_hpackEncMinCapacity == UINT32_MAX
+                || iEntryValue < m_hpackEncMinCapacity)
+                m_hpackEncMinCapacity = iEntryValue;
+            m_hpackEncCapacity = iEntryValue;
             break;
         case H2_SETTINGS_MAX_FRAME_SIZE:
             if ((iEntryValue < H2_DEFAULT_DATAFRAME_SIZE) ||
@@ -536,8 +580,7 @@ int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
 //                 doGoAway(H2_ERROR_FLOW_CONTROL_ERROR);
 //                 return 0;
 //             }
-            windowsSizeDiff = (int32_t)iEntryValue - m_iStreamOutInitWindowSize;
-            m_iStreamOutInitWindowSize = iEntryValue ;
+            newStreamWindowSize = iEntryValue;
             break;
         case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
             // This only limits peer-allowed server-initiated streams.
@@ -553,27 +596,35 @@ int H2ConnBase::processSettingFrame(H2FrameHeader *pHeader)
             break;
         }
     }
-    m_iCurrentFrameRemain = 0;
-    set_h2flag(H2_CONN_FLAG_SETTING_RCVD);
-
-    if (++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-    {
-        LS_INFO(getLogSession(), "SETTINGS frame abuse detected, close connection.");
-        return LS_FAIL;
-    }
-    sendSettingsFrame();
-    sendFrame0Bytes(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
-
+    int32_t windowsSizeDiff = newStreamWindowSize
+                              - m_iStreamOutInitWindowSize;
     if (windowsSizeDiff != 0)
     {
-        StreamMap::iterator itn, it = m_mapStream.begin();
-        for (; it != m_mapStream.end();)
+        StreamMap::iterator it = m_mapStream.begin();
+        for (; it != m_mapStream.end(); it = m_mapStream.next(it))
         {
-            it->adjWindowOut(windowsSizeDiff);
-            itn = m_mapStream.next(it);
-            it = itn;
+            int64_t window = (int64_t)it->getWindowOut() + windowsSizeDiff;
+            if (window > H2_FCW_MAX_SIZE || window < INT32_MIN)
+            {
+                doGoAway(H2_ERROR_FLOW_CONTROL_ERROR);
+                return 0;
+            }
         }
+
+        for (it = m_mapStream.begin(); it != m_mapStream.end();
+             it = m_mapStream.next(it))
+            it->adjWindowOut(windowsSizeDiff);
+        m_iStreamOutInitWindowSize = newStreamWindowSize;
     }
+
+    m_iCurrentFrameRemain = 0;
+    if (sendAck)
+    {
+        set_h2flag(H2_CONN_FLAG_SETTING_RCVD);
+        sendSettingsFrame();
+        sendFrame0Bytes(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
+    }
+
     return 0;
 }
 
@@ -610,8 +661,55 @@ int H2ConnBase::sendSettingsFrame()
     appendNbo4Bytes(&buf[settings_payload_size + 18], window_delta);
     m_iDataInWindow += window_delta;
     m_iCurDataInWindow += window_delta;
-    guaranteeOutput(buf, settings_payload_size + 22);
-    return 0;
+    return guaranteeOutput(buf, settings_payload_size + 22) == LS_FAIL
+           ? LS_FAIL : LS_OK;
+}
+
+
+static unsigned char *appendHpackInt(unsigned char *p,
+                                     unsigned char *end, uint32_t value)
+{
+    if (p == end)
+        return NULL;
+    if (value < 31)
+    {
+        *p++ = 0x20 | value;
+        return p;
+    }
+
+    *p++ = 0x3f;
+    value -= 31;
+    while (value >= 128)
+    {
+        if (p == end)
+            return NULL;
+        *p++ = (value & 0x7f) | 0x80;
+        value >>= 7;
+    }
+    if (p == end)
+        return NULL;
+    *p++ = value;
+    return p;
+}
+
+
+int H2ConnBase::appendHpackTableSizeUpdate(unsigned char *buf,
+                                           unsigned char *bufEnd)
+{
+    if (m_hpackEncCapacity == UINT32_MAX)
+        return 0;
+    unsigned char *p = appendHpackInt(buf, bufEnd, m_hpackEncMinCapacity);
+    if (p == NULL)
+        return LS_FAIL;
+    if (m_hpackEncCapacity != m_hpackEncMinCapacity)
+    {
+        p = appendHpackInt(p, bufEnd, m_hpackEncCapacity);
+        if (p == NULL)
+            return LS_FAIL;
+    }
+    m_hpackEncMinCapacity = UINT32_MAX;
+    m_hpackEncCapacity = UINT32_MAX;
+    return p - buf;
 }
 
 
@@ -644,6 +742,16 @@ int H2ConnBase::resetStream( uint32_t id, H2StreamBase *pStream, H2ErrorCode cod
 }
 
 
+void H2ConnBase::untrackPeerResetStream(H2StreamBase *stream)
+{
+    if (stream->isPeerResetCounted())
+    {
+        decPeerResetStream();
+        stream->clearPeerResetCounted();
+    }
+}
+
+
 
 int H2ConnBase::processWindowUpdateFrame(H2FrameHeader *pHeader)
 {
@@ -663,39 +771,38 @@ int H2ConnBase::processWindowUpdateFrame(H2FrameHeader *pHeader)
         return 0;
     }
 
+    bool controlCounted = false;
     if (delta < 10)
     {
-        if (++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-        {
-            LS_INFO(getLogSession(), "WINDOW_UPDATE frame abuse detected, close connection.");
-            return LS_FAIL;
-        }
+        ++m_iControlFrames;
+        controlCounted = true;
     }
 
     if (id == 0)
     {
         // || (id == 0 && ((delta % 4) != 0))
-        uint32_t tmpVal = m_iCurDataOutWindow + delta;
-        if (tmpVal > 2147483647)  //2^31 -1
+        int64_t tmpVal = (int64_t)m_iCurDataOutWindow + delta;
+        if (tmpVal > H2_FCW_MAX_SIZE)
         {
             //sendRstFrame(pHeader->getStreamId(), H2_ERROR_PROTOCOL_ERROR);
             LS_DBG_L(getLogSession(),
                      "connection WINDOW_UPDATE ERROR: %d, window size: %d, "
-                     "total %d (m_iDataInWindow: %d) ",
-                     delta, m_iCurDataOutWindow, tmpVal, m_iDataInWindow);
+                     "total %lld (m_iDataInWindow: %d) ",
+                     delta, m_iCurDataOutWindow, (long long)tmpVal,
+                     m_iDataInWindow);
             doGoAway(H2_ERROR_FLOW_CONTROL_ERROR);
             return 0;
         }
         LS_DBG_L(getLogSession(), "connection WINDOW_UPDATE: %d, "
-                 "current window size: %d, new: %d ",
-                 delta, m_iCurDataOutWindow, tmpVal);
+                 "current window size: %d, new: %lld ",
+                 delta, m_iCurDataOutWindow, (long long)tmpVal);
         if (m_iCurDataOutWindow <= 0 && tmpVal > 0)
         {
-            m_iCurDataOutWindow = tmpVal;
+            m_iCurDataOutWindow = (int32_t)tmpVal;
             onWriteEx2();
         }
         else
-            m_iCurDataOutWindow = tmpVal;
+            m_iCurDataOutWindow = (int32_t)tmpVal;
     }
     else
     {
@@ -711,6 +818,8 @@ int H2ConnBase::processWindowUpdateFrame(H2FrameHeader *pHeader)
         }
         else
         {
+            if (!controlCounted)
+                ++m_iControlFrames;
             if ((id & 1) == 1)
             {
                 if (id > m_uiLastStreamId)
@@ -743,7 +852,10 @@ int H2ConnBase::processRstFrame(H2FrameHeader *pHeader)
 
     H2StreamBase *stream = findStream(streamID);
     if (stream == NULL)
+    {
+        ++m_iControlFrames;
         return 0;
+    }
 
     ++m_uiRstStreams;
     if (m_uiRstStreams > 500 && m_uiRstStreams > m_uiStreams / 2)
@@ -760,8 +872,19 @@ int H2ConnBase::processRstFrame(H2FrameHeader *pHeader)
     uint32_t errorCode = beReadUint32(p);
     LS_DBG_L(getLogSession(), "streamID:%d processRstFrame, error code: %d",
              streamID, errorCode);
+    /* Handler shutdown can leave a disconnected stream in the map. Stop
+     * charging it against concurrency before invoking that cleanup. */
+    if (stream->getState() != HIOS_SHUTDOWN
+        && stream->markPeerResetCounted())
+        incPeerResetStream();
     stream->setFlag(HIO_FLAG_PEER_RESET, 1);
     stream->onPeerClose();
+    if (m_uiPeerResetStreams > MAX_PEER_RESET_STREAMS)
+    {
+        LS_INFO(getLogSession(), "too many pending peer-reset HTTP/2 "
+                "streams: %u", m_uiPeerResetStreams);
+        return H2_ERROR_ENHANCE_YOUR_CALM;
+    }
     return 0;
 }
 
@@ -778,13 +901,24 @@ void H2ConnBase::skipRemainData()
 }
 
 
+void H2ConnBase::discardStreamInput(H2StreamBase *stream)
+{
+    int buffered = stream->getBufIn()->size();
+    if (buffered > 0)
+    {
+        addWindowInToUpdate(buffered);
+        stream->clearBufIn();
+    }
+}
+
+
 int H2ConnBase::processDataFrame(H2FrameHeader *pHeader)
 {
     uint32_t streamID = pHeader->getStreamId();
     int framePayloadLen = m_iCurrentFrameRemain;
 
     printLogMsg(pHeader);
-    if (streamID == 0 || streamID > m_uiLastStreamId)
+    if (validateDataFrameHeader(pHeader) == LS_FAIL)
         return LS_FAIL;
 
     if (pHeader->getFlags() & H2_FLAG_PADDED)
@@ -805,6 +939,7 @@ int H2ConnBase::processDataFrame(H2FrameHeader *pHeader)
     {
         LS_DBG_L(getLogSession(), "stream: %p, isPeerShutdown: %d ",
                  stream, stream?stream->isPeerShutdown():0);
+        addWindowInToUpdate(framePayloadLen);
         skipRemainData();
         resetStream(streamID, stream, H2_ERROR_STREAM_CLOSED);
         return 0;
@@ -813,6 +948,7 @@ int H2ConnBase::processDataFrame(H2FrameHeader *pHeader)
     }
     if (stream->consumeWindowIn(framePayloadLen) == LS_FAIL)
     {
+        addWindowInToUpdate(framePayloadLen);
         skipRemainData();
         resetStream(streamID, stream, H2_ERROR_FLOW_CONTROL_ERROR);
         return 0;
@@ -825,15 +961,10 @@ int H2ConnBase::processDataFrame(H2FrameHeader *pHeader)
         stream->adjWindowToUpdate(1 + m_padLen);
     }
 
-    if (m_iCurrentFrameRemain == m_padLen
+    if ((pHeader->getFlags() & H2_FLAG_PADDED)
+        && m_iCurrentFrameRemain == m_padLen
         && !(pHeader->getFlags() & H2_CTRL_FLAG_FIN))
-    {
-        if (++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-        {
-            LS_INFO(getLogSession(), "Zero length DATA frame abuse detected, close connection.");
-            return LS_FAIL;
-        }
-    }
+        ++m_iControlFrames;
     if (m_iCurrentFrameRemain > m_padLen)
         m_inputState = ST_DATA_PAYLOAD;
     else
@@ -897,6 +1028,10 @@ int H2ConnBase::tryReadFrameHeader()
     if (ret >= H2_FRAME_HEADER_SIZE)
     {
         m_iCurrentFrameRemain = m_curH2Header.getLength();
+        // Padding is scoped to a single DATA frame.  The direct-read path
+        // bypasses processDataFrame(), which normally clears this value for
+        // an unpadded frame.
+        m_padLen = 0;
         LS_DBG_L(getLogSession(), "frame type %d, size: %d, flag: 0x%hhx",
                  m_curH2Header.getType(), m_iCurrentFrameRemain, m_curH2Header.getFlags());
         if (m_iCurrentFrameRemain > H2_DEFAULT_DATAFRAME_SIZE)
@@ -911,7 +1046,7 @@ int H2ConnBase::tryReadFrameHeader()
             && (m_curH2Header.getFlags() & H2_FLAG_PADDED) == 0)
         {
             uint32_t streamId = m_curH2Header.getStreamId();
-            if (streamId == 0 || streamId > m_uiLastStreamId)
+            if (validateDataFrameHeader(&m_curH2Header) == LS_FAIL)
             {
                 doGoAway(H2_ERROR_PROTOCOL_ERROR);
                 return LS_FAIL;
@@ -927,6 +1062,7 @@ int H2ConnBase::tryReadFrameHeader()
             {
                 if (m_current->consumeWindowIn(m_iCurrentFrameRemain) == LS_FAIL)
                 {
+                    addWindowInToUpdate(m_iCurrentFrameRemain);
                     resetStream(streamId, m_current,
                                 H2_ERROR_FLOW_CONTROL_ERROR);
                     m_current = NULL;
@@ -941,12 +1077,15 @@ int H2ConnBase::tryReadFrameHeader()
                     if (m_current->onPeerShutdown() == LS_FAIL)
                         resetStream(m_curH2Header.getStreamId(), m_current,
                                     H2_ERROR_PROTOCOL_ERROR);
+                    else if (m_current->isWantRead())
+                        m_current->onRead();
                     m_current = NULL;
                     return 0;
                 }
             }
             else
             {
+                addWindowInToUpdate(m_iCurrentFrameRemain);
                 resetStream(streamId, m_current, H2_ERROR_STREAM_CLOSED);
                 m_current = NULL;
                 m_inputState = ST_SKIP_REMAIN;
@@ -1019,16 +1158,31 @@ int H2ConnBase::processDataFrameDirectBuffer(H2FrameHeader *pHeader)
 
 int H2ConnBase::processDataFrameSkipRemain(H2FrameHeader *pHeader)
 {
+    char buf[4096];
     while (m_iCurrentFrameRemain > 0)
     {
-        char buf[m_iCurrentFrameRemain];
-        int ret = getInStream()->read(buf, m_iCurrentFrameRemain);
+        int len = (m_iCurrentFrameRemain < (int)sizeof(buf))
+                  ? m_iCurrentFrameRemain : (int)sizeof(buf);
+        int ret = getInStream()->read(buf, len);
         if (ret > 0)
         {
             m_iCurrentFrameRemain -= ret;
         }
         else
             return ret;
+    }
+    if (m_current)
+    {
+        if (pHeader->getFlags() & H2_CTRL_FLAG_FIN)
+        {
+            if (m_current->onPeerShutdown() == LS_FAIL)
+                resetStream(pHeader->getStreamId(), m_current,
+                            H2_ERROR_PROTOCOL_ERROR);
+        }
+        else
+            m_current->windowUpdate();
+        if (m_current && m_current->isWantRead())
+            m_current->onRead();
     }
     return tryReadFrameHeader();
 }
@@ -1063,32 +1217,36 @@ int H2ConnBase::processContinuationFrame(H2FrameHeader *pHeader)
     if (m_h2flag & H2_CONN_FLAG_GOAWAY)
         return 0;
     uint32_t id = pHeader->getStreamId();
-    if ((id != m_uiLastStreamId)
+    if ((id != m_uiHeaderStreamId)
         || (m_h2flag & H2_CONN_HEADERS_START) == 0)
     {
         LS_DBG_L(getLogSession(), "received unexpected CONTINUATION frame, expect id: %d, "
-                 " connection flag: %d", m_uiLastStreamId, m_h2flag);
+                 " connection flag: %d", m_uiHeaderStreamId, m_h2flag);
         return LS_FAIL;
     }
+    unsigned char flags = m_headerFlags;
     if (pHeader->getFlags() & H2_FLAG_END_HEADERS)
+    {
+        flags |= H2_FLAG_END_HEADERS;
         clr_h2flag(H2_CONN_HEADERS_START);
+    }
 
-    return processHeaderIn(id, pHeader->getFlags());
+    return processHeaderIn(id, flags);
 }
 
 
 int H2ConnBase::processHeaderIn(uint32_t id, unsigned char iHeaderFlag)
 {
+    if (m_iCurrentFrameRemain < m_padLen)
+        return H2_ERROR_PROTOCOL_ERROR;
     int iDatalen = (m_bufInput.size() < m_iCurrentFrameRemain - m_padLen) ?
                    (m_bufInput.size()) : (m_iCurrentFrameRemain - m_padLen);
-    if (iDatalen <= 0)
+    if (iDatalen <= 0 && !(iHeaderFlag & H2_FLAG_END_HEADERS))
     {
-        if ((iHeaderFlag & H2_FLAG_END_HEADERS) == 0
-            && ++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-        {
-            LS_INFO(getLogSession(), "Zero-length HEADER/CONTINUATION frame abuse detected, close connection.");
-            return LS_FAIL;
-        }
+        ++m_iControlFrames;
+        //The frame loop discards this initial HEADERS frame's padding.  It
+        //must not reduce the payload length of the following CONTINUATION.
+        m_padLen = 0;
         return 0;
     }
 
@@ -1121,7 +1279,12 @@ int H2ConnBase::processHeaderIn(uint32_t id, unsigned char iHeaderFlag)
     }
 
     if (!(iHeaderFlag & H2_FLAG_END_HEADERS))
+    {
+        // Padding belongs only to the initial HEADERS frame.  CONTINUATION
+        // frames carry the remaining header block without padding.
+        m_padLen = 0;
         return 0;
+    }
     unsigned char *pSrc;
     if (needToMove)
     {
@@ -1157,15 +1320,7 @@ int H2ConnBase::processPriority(uint32_t id)
     H2StreamBase *stream = findStream(id);
     if (stream)
     {
-        if (stream->getFlag() & HIO_FLAG_PRI_SET)
-        {
-            if (++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-            {
-                LS_INFO(getLogSession(), "PRIORITY frame abuse detected, close connection.");
-                return LS_FAIL;
-            }
-        }
-        else
+        if (!(stream->getFlag() & HIO_FLAG_PRI_SET))
             stream->setFlag(HIO_FLAG_PRI_SET, 1);
         stream->apply_priority(&m_priority);
     }
@@ -1180,14 +1335,16 @@ int H2ConnBase::processHeadersFrame(H2FrameHeader *pHeader)
 
     if (verifyStreamId(id) == LS_FAIL)
         return LS_FAIL;
+    m_uiHeaderStreamId = id;
 
     unsigned char iHeaderFlag = pHeader->getFlags();
+    m_headerFlags = iHeaderFlag & H2_CTRL_FLAG_FIN;
 
     unsigned char *pSrc = (unsigned char *)m_bufInput.begin();
     if (iHeaderFlag & H2_FLAG_PADDED)
     {
         m_padLen = *pSrc;
-        if (m_iCurrentFrameRemain <= 1 + m_padLen)
+        if (m_iCurrentFrameRemain < 1 + m_padLen)
         {
              return H2_ERROR_PROTOCOL_ERROR;
         }
@@ -1254,11 +1411,19 @@ int H2ConnBase::sendDataFrame(uint32_t uiStreamId, int flag,
              , getLogSession()->getLogId(), uiStreamId, flag, pIov, total);
     wantFlush2();
 
-    appendOutput((char *)&header, 9);
+    if (appendOutput((char *)&header, 9) != 9)
+    {
+        drop("DATA frame header output failed");
+        return LS_FAIL;
+    }
     if (pIov)
         ret = appendOutput(pIov, total);
-    if (ret != -1)
-        m_iCurDataOutWindow -= total;
+    if (ret != total)
+    {
+        drop("DATA frame payload output failed");
+        return LS_FAIL;
+    }
+    m_iCurDataOutWindow -= total;
     return ret;
 }
 
@@ -1273,13 +1438,21 @@ int H2ConnBase::sendDataFrame(uint32_t uiStreamId, int flag,
              , getLogSession()->getLogId(), uiStreamId, flag, pBuf, len);
     wantFlush2();
 
-    appendOutput((char *)&header, 9);
+    if (appendOutput((char *)&header, 9) != 9)
+    {
+        drop("DATA frame header output failed");
+        return LS_FAIL;
+    }
     if (pBuf)
         ret = appendOutput(pBuf, len);
 //    if (pBuf)
 //        ret = cacheWrite(pBuf, len);
-    if (ret != -1)
-        m_iCurDataOutWindow -= ret;
+    if (ret != len)
+    {
+        drop("DATA frame payload output failed");
+        return LS_FAIL;
+    }
+    m_iCurDataOutWindow -= len;
     return ret;
 }
 
@@ -1294,11 +1467,19 @@ int H2ConnBase::sendfileDataFrame(uint32_t uiStreamId, int flag, int fd,
              , getLogSession()->getLogId(), uiStreamId, flag, fd, (long long)off, len);
     wantFlush2();
 
-    appendOutput((char *)&header, 9);
+    if (appendOutput((char *)&header, 9) != 9)
+    {
+        drop("DATA frame header output failed");
+        return LS_FAIL;
+    }
     if (len)
         ret = appendSendfileOutput(fd, off, len);
-    if (ret != -1)
-        m_iCurDataOutWindow -= ret;
+    if (ret != len)
+    {
+        drop("DATA frame payload output failed");
+        return LS_FAIL;
+    }
+    m_iCurDataOutWindow -= len;
     return ret;
 }
 
@@ -1312,8 +1493,7 @@ int H2ConnBase::sendFrame8Bytes(H2FrameType type, uint32_t uiStreamId,
     appendNbo4Bytes(&buf[13], uiVal2);
     LS_DBG_H(getLogSession()->getLogger(), "[%s-%d] send %s frame, stream: %d, value: %d"
              , getLogSession()->getLogId(), uiStreamId, getH2FrameName(type), uiVal1, uiVal2);
-    guaranteeOutput(buf, 17);
-    return 0;
+    return guaranteeOutput(buf, 17) == LS_FAIL ? LS_FAIL : LS_OK;
 }
 
 
@@ -1329,12 +1509,16 @@ int H2ConnBase::sendFrame4Bytes(H2FrameType type, uint32_t uiStreamId,
              uiStreamId, getH2FrameName(type), uiVal1);
     if (immed_flush)
     {
-        appendOutput(buf, 13);
+        if (appendOutput(buf, 13) != 13)
+        {
+            drop("H2 frame output failed");
+            return LS_FAIL;
+        }
         flush();
     }
-    else
-        guaranteeOutput(buf, 13);
-    return 0;
+    else if (guaranteeOutput(buf, 13) == LS_FAIL)
+        return LS_FAIL;
+    return LS_OK;
 }
 
 
@@ -1345,8 +1529,7 @@ int H2ConnBase::sendFrame0Bytes(H2FrameType type, unsigned char flags,
     new (buf) H2FrameHeader(0, type, flags, uiStreamId);
     LS_DBG_H(getLogSession()->getLogger(), "[%s-%d] send %s frame, with Flag: %d"
              , getLogSession()->getLogId(), uiStreamId, getH2FrameName(type), flags);
-    guaranteeOutput(buf, 9);
-    return 0;
+    return guaranteeOutput(buf, 9) == LS_FAIL ? LS_FAIL : LS_OK;
 }
 
 
@@ -1357,9 +1540,13 @@ int H2ConnBase::sendPingFrame(uint8_t flags, uint8_t *pPayload)
     memcpy(&buf[9], (char *)pPayload, H2_PING_FRAME_PAYLOAD_SIZE);
     LS_DBG_H(getLogSession()->getLogger(), "[%s-%d] send %s frame, with Flag: %d"
              , getLogSession()->getLogId(), 0, "PING", flags);
-    appendOutput(buf, 17);
+    if (appendOutput(buf, 17) != 17)
+    {
+        drop("H2 frame output failed");
+        return LS_FAIL;
+    }
     flush();
-    return 0;
+    return LS_OK;
 }
 
 
@@ -1375,6 +1562,8 @@ int H2ConnBase::processPingFrame(H2FrameHeader *pHeader)
         return LS_FAIL;
     }
 
+    ++m_iControlFrames;
+
     if (!(pHeader->getFlags() & H2_FLAG_ACK) || m_timevalPing.tv_sec == 0)
     {
         uint8_t payload[H2_PING_FRAME_PAYLOAD_SIZE];
@@ -1384,11 +1573,6 @@ int H2ConnBase::processPingFrame(H2FrameHeader *pHeader)
         {
             LS_DBG_L(getLogSession(), "unexpected PING frame, %.8s", payload);
             return 0;
-        }
-        if (++m_iControlFrames > MAX_CONTROL_FRAMES_RATE)
-        {
-            LS_INFO(getLogSession(), "PING frame abuse detected, close connection.");
-            return LS_FAIL;
         }
         return sendPingFrame(H2_FLAG_ACK, payload);
     }
@@ -1474,7 +1658,9 @@ int H2ConnBase::sendHeaderContFrame(uint32_t uiStreamID, uint8_t flag,
                  getH2FrameName(type), flag, frameSize);
         H2FrameHeader header(frameSize, type, flag, uiStreamID);
         memcpy((char *)p - 9, &header, 9);
-        guaranteeOutput((const char *)p - 9, frameSize + 9);
+        if (guaranteeOutput((const char *)p - 9, frameSize + 9)
+            != frameSize + 9)
+            return LS_FAIL;
         if (size > 0)
         {
             p += frameSize;
@@ -1494,7 +1680,10 @@ int H2ConnBase::sendReqHeaders(uint32_t id, int flag,
     unsigned char *buf_end = cur + H2_TMP_HDR_BUFF_SIZE;
 
     req_hdrs->prepareSendHpack();
-    cur += encodeReqHeaders(cur, buf_end, req_hdrs);
+    int encoded = encodeReqHeaders(cur, buf_end, req_hdrs);
+    if (encoded == LS_FAIL)
+        return LS_FAIL;
+    cur += encoded;
 
     int total = cur - hdr_buf - 16;
     return sendHeaderContFrame(id, flag, H2_FRAME_HEADERS,
@@ -1505,7 +1694,10 @@ int H2ConnBase::sendReqHeaders(uint32_t id, int flag,
 int H2ConnBase::encodeReqHeaders(unsigned char *buf, unsigned char *buf_end,
                                  const UnpackedHeaders *hdrs)
 {
-    unsigned char *cur = buf;
+    int updateLen = appendHpackTableSizeUpdate(buf, buf_end);
+    if (updateLen == LS_FAIL)
+        return LS_FAIL;
+    unsigned char *cur = buf + updateLen;
 
     lsxpack_header *hdr = (lsxpack_header *)hdrs->begin();
     const lsxpack_header *end = hdrs->end();
@@ -1590,7 +1782,7 @@ int H2ConnBase::bufferOutput(const char *data, int size)
 {
     int blockSize;
     int remain = size;
-    int ret;
+    int ret = 0;
     assert(m_pendingOutSize == 0);
     while (remain > 0)
     {
@@ -1607,7 +1799,6 @@ int H2ConnBase::bufferOutput(const char *data, int size)
     }
     LS_DBG_H(getLogSession(), "[H2] bufferOutput(%d), buffered: %d, total buffer size = %d",
              size, size - remain, getBuf()->size());
-    assert(ret > 0);
     return size - remain;
 }
 
@@ -1643,31 +1834,40 @@ int H2ConnBase::appendOutput(IOVec *pIov, int size)
     size_t remain = size;
     int write_through = (getBuf()->size() == 0 && isDirectBuffer());
     closePendingOut();
-    struct iovec *iov = pIov->begin();
     while(remain > 0)
     {
+        while (!pIov->empty() && pIov->begin()->iov_len == 0)
+            pIov->pop_front(1);
+        if (pIov->empty())
+            break;
+        struct iovec *iov = pIov->begin();
         if (iov->iov_len > remain)
             len = remain;
         else
             len = iov->iov_len;
         if (write_through)
         {
-            ret = directBuffer((char *)iov->iov_base, len);
+            ssize_t direct = directBuffer((char *)iov->iov_base, len);
             LS_DBG_H(getLogSession(), "SSL bufferedWrite(%p, %zd) return %zd",
-                        iov->iov_base, len, ret);
+                        iov->iov_base, len, direct);
+            ret = direct > 0 ? direct : 0;
+            if (ret > len)
+                ret = len;
             if (ret < len)
+            {
                 write_through = 0;
+                int buffered = bufferOutput(
+                    (char *)iov->iov_base + ret, len - ret);
+                if (buffered > 0)
+                    ret += buffered;
+            }
         }
         else
-        {
             ret = bufferOutput((char *)iov->iov_base, len);
-        }
+        if (ret == 0)
+            break;
         if (ret >= iov->iov_len)
-        {
             pIov->pop_front(1);
-            ++iov;
-            assert(iov == pIov->begin());
-        }
         else
         {
             iov->iov_base = (char *)iov->iov_base + ret;
@@ -1675,7 +1875,7 @@ int H2ConnBase::appendOutput(IOVec *pIov, int size)
         }
         remain -= ret;
     }
-    return size;
+    return size - remain;
 }
 
 
@@ -1943,4 +2143,3 @@ void H2ConnBase::drop(const char *reason)
              reason, m_mapStream.size());
     set_h2flag(H2_CONN_FLAG_DROP);
 }
-

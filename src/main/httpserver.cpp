@@ -534,14 +534,62 @@ int HttpServerImpl::authAdminReq(char *pAuth)
 }
 
 
+static int isDefaultTmpDir(const char *path)
+{
+    struct stat pathSt, tmpSt;
+    return stat(path, &pathSt) == 0
+           && stat(DEFAULT_TMP_DIR, &tmpSt) == 0
+           && pathSt.st_dev == tmpSt.st_dev && pathSt.st_ino == tmpSt.st_ino;
+}
+
+
+static const char *safeDefaultStatDir()
+{
+    struct stat st;
+    if (stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode))
+        return "/dev/shm/ols/status";
+    static char path[MAX_PATH_LEN];
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/')
+        --rootLen;
+    int n = snprintf(path, sizeof(path), "%.*s/tmp/status", rootLen, root);
+    return n > 0 && n < (int)sizeof(path) ? path : NULL;
+}
+
+
 void HttpServerImpl::setSwapDir(const char *pDir)
 {
     if (pDir)
     {
+        if (isDefaultTmpDir(pDir))
+        {
+            LS_WARN("swappingDir cannot use the root-owned temporary directory; "
+                    "using the default swap directory");
+            pDir = DEFAULT_SWAP_DIR;
+        }
         m_sSwapDirectory = pDir;
-        chown(m_sSwapDirectory.c_str(),
-              ServerProcessConfig::getInstance().getUid(),
-              ServerProcessConfig::getInstance().getGid());
+        char path[MAX_PATH_LEN];
+        if (strlen(pDir) >= sizeof(path))
+        {
+            LS_ERROR("Swap directory path is too long");
+            return;
+        }
+        lstrncpy(path, pDir, sizeof(path));
+        int len = strlen(path);
+        while (len > 1 && path[len - 1] == '/')
+            path[--len] = 0;
+        int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd != -1)
+        {
+            if (getuid() == 0
+                && fchown(fd, ServerProcessConfig::getInstance().getUid(),
+                          ServerProcessConfig::getInstance().getGid()) == -1)
+                LS_ERROR("Failed to change swap directory owner: %s", path);
+            close(fd);
+        }
+        else if (errno != ENOENT)
+            LS_ERROR("Invalid swap directory: %s", path);
     }
 }
 
@@ -1319,7 +1367,7 @@ static int readVersion(const char *path)
     //a, b, c and d will take up to 2 digits
     char s[21] = {0};
     int ver = 0;
-    FILE *fp = fopen(path, "r");
+    FILE *fp = nio_fopen_for_read(path);
     if (fp)
     {
         ssize_t bytes = fread(s, 1, 20, fp);
@@ -1417,7 +1465,7 @@ static char *detectPlat(char *str, int max_len)
     AutoStr2 sPlat;
     sPlat.setStr(MainServerConfig::getInstance().getServerRoot());
     sPlat.append("/PLAT", 5);
-    FILE *fp = fopen(sPlat.c_str(), "r");
+    FILE *fp = nio_fopen_for_read(sPlat.c_str());
     if (fp)
     {
         if (!fgets(str, max_len - 1, fp))
@@ -1706,10 +1754,16 @@ int removeMatchFile(const char *pDir, const char *prefix)
     if ((d = opendir(achTemp)) == NULL)
         return LS_FAIL;
 
+    // A main-process core may remain when archiving failed. Keep it until a
+    // later startup can move it into the root-owned backup directory.
+    int preserveCores = strncmp(achTemp, DEFAULT_SWAP_DIR,
+                                strlen(DEFAULT_SWAP_DIR)) == 0;
     while ((entry = readdir(d)) != NULL)
     {
         if (!prefixLen || strncmp(entry->d_name, prefix, prefixLen) == 0)
         {
+            if (preserveCores && strncmp(entry->d_name, "core", 4) == 0)
+                continue;
             if (memccpy(&achTemp[dirLen], entry->d_name, 0,
                         sizeof(achTemp) - dirLen) == NULL)
                 continue;
@@ -2318,7 +2372,18 @@ int HttpServerImpl::startListeners(const XmlNode *pRoot)
 }
 #define DEFAULT_ADMIN_FCGI_NAME     "AdminPHP"
 #define DEFAULT_ADMIN_PHP_FCGI      "$VH_ROOT/fcgi-bin/admin_php"
-#define DEFAULT_ADMIN_PHP_FCGI_URI  "UDS:/" DEFAULT_TMP_DIR "/admin_php.sock"
+static int buildExtappSocket(char *buf, int size, const char *name)
+{
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/')
+        --rootLen;
+    int len = snprintf(buf, size, "uds:/%.*s/extapp-sock/%s",
+                       rootLen, root, name);
+    return (len > 0 && len < size && len - 5 < LS_UDS_MAX_LEN) ? 0 : -1;
+}
+
+
 #define ADMIN_PHP_SESSION           "$SERVER_ROOT/admin/tmp"
 #define WEBADMIN_ENABLE_FILE        "$SERVER_ROOT/admin/conf/enable_webadmin"
 #define WEBADMIN_DISABLED_HTML      "html.disabled/"
@@ -2397,6 +2462,9 @@ int HttpServerImpl::configAdminConsole(const XmlNode *pNode)
 const char *HttpServerImpl::configAdminPhpUri(const XmlNode *pNode)
 {
     const char *pURI;
+    static char defaultURI[LS_UDS_MAX_LEN + 5];
+    if (buildExtappSocket(defaultURI, sizeof(defaultURI), "admin_php.sock") == -1)
+        return NULL;
 
     pURI = pNode->getChildValue("phpFcgiAddr");
 
@@ -2410,11 +2478,11 @@ const char *HttpServerImpl::configAdminPhpUri(const XmlNode *pNode)
                     "The PHP fast CGI for admin server must"
                     " use localhost interface"
                     " or unix domain socket, use default!");
-            pURI = DEFAULT_ADMIN_PHP_FCGI_URI;
+            pURI = defaultURI;
         }
     }
     else
-        pURI = DEFAULT_ADMIN_PHP_FCGI_URI;
+        pURI = defaultURI;
 
     GSockAddr addr;
 
@@ -2588,7 +2656,7 @@ int HttpServerImpl::loadWebAdminAcl(AutoStr2 &sAcl)
         (access(achFile, F_OK) != 0))
         return 0;
 
-    fd = open(achFile, O_RDONLY);
+    fd = open(achFile, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         LS_ERROR(ConfigCtx::getCurConfigCtx(), "failed to read %s: %s, "
@@ -3419,6 +3487,11 @@ int HttpServerImpl::configSecurity(const XmlNode *pRoot)
             iAllowExtAppSetuid ? "is" : "is not");
         config.setAllowExtAppSetuid(iAllowExtAppSetuid);
 
+        // bcrypt runs synchronously on the event loop; each cost step doubles
+        // the work, so cap the cost accepted from password files.
+        UserDir::setMaxBcryptCost(currentCtx.getLongValue(pNode,
+                                  "maxBcryptCost", 4, 31, 12));
+
         // CGI
         CgidWorker *pWorker = (CgidWorker *) ExtAppRegistry::addApp(
                                   EA_CGID, LSCGID_NAME);
@@ -3495,23 +3568,6 @@ int HttpServerImpl::denyAccessFiles(HttpVHost *pVHost, const char *pFile,
     return LS_FAIL;
 }
 
-
-static const char *getAutoIndexURI(const XmlNode *pNode)
-{
-    const char *pURI = pNode->getChildValue("autoIndexURI");
-
-    if (pURI)
-    {
-        if (*pURI != '/')
-        {
-            LS_ERROR(ConfigCtx::getCurConfigCtx(),
-                     "Invalid AutoIndexURI, must be started with a '/'");
-            return NULL;
-        }
-    }
-
-    return pURI;
-}
 
 void HttpServerImpl::testAndFixDirs(const char *pSuffix, uid_t uid, gid_t gid, mode_t mod)
 {
@@ -3632,11 +3688,6 @@ int HttpServerImpl::configServerBasic2(const XmlNode *pRoot,
 
         m_serverContext.configAutoIndex(pRoot);
         m_serverContext.configDirIndex(pRoot);
-        const char *pURI = getAutoIndexURI(pRoot);
-
-        if (pURI)
-            MainServerConfig::getInstance().setAutoIndexURI(pURI);
-
         int sv = ConfigCtx::getCurConfigCtx()->getLongValue(pRoot,
                  "showVersionNumber", 0, 2, 0);
         HttpRespHeaders::hideServerSignature(sv);
@@ -4260,13 +4311,18 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
             MainServerConfigObj.setCrashGuard(1);
 
         pValue = pRoot->getChildValue("statDir");
-        if (pValue == NULL)
+        if (pValue && isDefaultTmpDir(pValue))
         {
-            struct stat st;
-            if (stat("/dev/shm", &st) == 0)
-            {
-                pValue = "/dev/shm/ols/status";
-            }
+            LS_WARN("statDir cannot use the root-owned temporary directory; "
+                    "using the default status directory");
+            pValue = safeDefaultStatDir();
+        }
+        if (pValue == NULL)
+            pValue = safeDefaultStatDir();
+        if (!pValue)
+        {
+            LS_ERROR("Default status directory path is too long");
+            return LS_FAIL;
         }
         verifyStatDir(pValue);
         m_sRTReportFile = sStatDir;
@@ -4494,7 +4550,6 @@ int HttpServerImpl::configIpToLoc(const XmlNode *pNode)
 }
 
 
-#define DEFAULT_LSRECAPTCHA_SOCK    "uds:/" DEFAULT_TMP_DIR "/lsrecaptcha.sock"
 int HttpServerImpl::configLsrecaptchaWorker(const XmlNode *pNode)
 {
     const char *pName = "lsrecaptcha";
@@ -4508,7 +4563,9 @@ int HttpServerImpl::configLsrecaptchaWorker(const XmlNode *pNode)
     int iKeepAlive = 1;
     int iKeepAliveTimeout = 60;
 
-    const char *pAddr = DEFAULT_LSRECAPTCHA_SOCK;
+    char pAddr[LS_UDS_MAX_LEN + 5];
+    if (buildExtappSocket(pAddr, sizeof(pAddr), "lsrecaptcha.sock") == -1)
+        return -1;
 
     // FIXME: is this necessary?
     GSockAddr addr;
@@ -4537,13 +4594,12 @@ int HttpServerImpl::configLsrecaptchaWorker(const XmlNode *pNode)
 
     ExtWorkerConfig * pConfig = pWorker->getConfigPointer();
     assert( pConfig );
-    if ( pAddr )
-        if ( pWorker->setURL( pAddr ) )
-        {
-            LS_ERROR(ConfigCtx::getCurConfigCtx(), "failed to set socket address to %s!",
-                    pAddr);
-            return -1;
-        }
+    if (pWorker->setURL(pAddr))
+    {
+        LS_ERROR(ConfigCtx::getCurConfigCtx(), "failed to set socket address to %s!",
+                 pAddr);
+        return -1;
+    }
 
     pWorker->setRole( HandlerType::ROLE_RESPONDER );
     pConfig->setPersistConn( iKeepAlive );
@@ -4860,6 +4916,8 @@ int HttpServerImpl::initQuic(const XmlNode *pNode)
                                         LSQUIC_DF_PTPC_DYN_TARGET);
     settings.es_ptpc_max_packtol = GET_VAL(pNode, "quicPtpcMaxPacktol", 0, LONG_MAX,
                                         LSQUIC_DF_PTPC_MAX_PACKTOL);
+    settings.es_qpack_dec_max_blocked = 0;
+
     const struct {
         const char  *name;
         float       *setting;
@@ -5548,7 +5606,6 @@ int HttpServerImpl::initLscpd()
     pVHost->setDocRoot(pVHost->getVhRoot()->c_str());
     pVHost->getRootContext().setAutoIndex(1);
 
-    pVHost->setAutoIndexURI("/_autoindex/default.php");
     pVHost->getRootContext().enableScript(1);
     pVHost->getRootContext().setCustomErrUrls("404", "/error404.html");
     pVHost->getRootContext().getExpires().enable(1);
@@ -5578,7 +5635,10 @@ int HttpServerImpl::initLscpd()
     CgidWorker * pWorker = (CgidWorker *)ExtAppRegistry::addApp(
                             EA_CGID, LSCGID_NAME );
 
-    pWorker->getConfig().setSocket("uds:/" DEFAULT_TMP_DIR "/cgid/cgid.sock");
+    char cgidSocket[LS_UDS_MAX_LEN + 5];
+    if (buildExtappSocket(cgidSocket, sizeof(cgidSocket), "cgid.sock") == -1)
+        return LS_FAIL;
+    pWorker->getConfig().setSocket(cgidSocket);
     pWorker->start(mainServerConfig.getServerRoot(), NULL,
                    getuid(), getgid(), getpriority(PRIO_PROCESS, 0));
     endConfig(0);

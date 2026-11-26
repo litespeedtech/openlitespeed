@@ -50,6 +50,10 @@ public:
 
 
     virtual void resetConnector() = 0;
+    virtual bool isResponsePending() const = 0;
+    //Set before a retry decision: the request went out on a pooled
+    //connection that closed before any response byte arrived.
+    virtual void setClosedBeforeResponse(bool closed)  {}
     virtual bool isRecoverable() = 0;
     virtual int  tryRecover() = 0;
     virtual void suspend() = 0;

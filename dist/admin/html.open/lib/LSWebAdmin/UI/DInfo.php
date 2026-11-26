@@ -178,8 +178,8 @@ class DInfo
 
     /**
      * Whether the config currently being rendered is read-only. Decided per
-     * config root: a root loaded from an include-bearing file (DirectAdmin
-     * server/vhost) is read-only, while an include-free admin config stays
+     * config root: a root loaded from an include-bearing server/vhost file
+     * is read-only, while an include-free admin config stays
      * editable in the same request. Falls back to the legacy process-global for
      * any caller that has not populated conf data.
      */

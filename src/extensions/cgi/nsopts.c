@@ -266,7 +266,7 @@ static int read_opts(const char *nsopts, char **opts_raw)
     char *data = NULL;
     int rc, count = 0;
     DEBUG_MESSAGE("read_opts: %s\n", nsopts);
-    int fd = open(nsopts, O_RDONLY);
+    int fd = open(nsopts, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         int err = errno;
@@ -998,7 +998,14 @@ int nsopts_get(lscgid_t *pCGI, int *allocated, SetupOp **setupOps,
             /* These files control privileged mount operations.  Validate the
              * exact path immediately before opening it as root. */
             if (geteuid() == 0)
+            {
                 rc = check_root_protected_file((char *)env);
+                if (rc)
+                    ls_stderr("Namespace refuses %s template %s: %s\n",
+                              i ? "vhost (LS_NS_CONF2)"
+                                : "server (LS_NS_CONF)",
+                              env, NS_TEMPLATE_REQUIREMENT);
+            }
             if (!rc)
                 rc = nsopts_parse(env, &count, allocated, setupOps,
                                   setupOps_size);

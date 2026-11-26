@@ -755,11 +755,18 @@ int NtwkIOLink::tryProtocolProxy()
 
 done:
     /* we need to consume the appropriate amount of data from the socket */
-    do
+    int consumed = 0;
+    while (consumed < size)
     {
-        ret = recv(fd, &hdr, size, 0);
-    } while (ret == -1 && errno == EINTR);
-    return (ret >= 0) ? 1 : -1;
+        do
+        {
+            ret = recv(fd, (char *)&hdr + consumed, size - consumed, 0);
+        } while (ret == -1 && errno == EINTR);
+        if (ret <= 0)
+            return -1;
+        consumed += ret;
+    }
+    return 1;
 }
 
 
@@ -2004,48 +2011,125 @@ static char s_redirectSSL2[] =
     "Connection: Close\r\n\r\n";
 
 
+static bool isSafeRedirectAuthority(const char *value, int len)
+{
+    if (len <= 0)
+        return false;
+    const char *end = value + len;
+    const char *hostEnd;
+    if (*value == '[')
+    {
+        hostEnd = (const char *)memchr(value + 1, ']', end - value - 1);
+        if (!hostEnd || hostEnd == value + 1)
+            return false;
+        for (const char *p = value + 1; p < hostEnd; ++p)
+            if (!isxdigit((unsigned char)*p) && *p != ':' && *p != '.')
+                return false;
+        ++hostEnd;
+    }
+    else
+    {
+        hostEnd = (const char *)memchr(value, ':', len);
+        if (!hostEnd)
+            hostEnd = end;
+        if (hostEnd == value)
+            return false;
+        for (const char *p = value; p < hostEnd; ++p)
+            if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-'
+                && *p != '_' && *p != '~')
+                return false;
+    }
+
+    if (hostEnd == end)
+        return true;
+    if (*hostEnd++ != ':' || hostEnd == end)
+        return false;
+    unsigned port = 0;
+    for (; hostEnd < end; ++hostEnd)
+    {
+        if (!isdigit((unsigned char)*hostEnd))
+            return false;
+        port = port * 10 + (*hostEnd - '0');
+        if (port > 65535)
+            return false;
+    }
+    return true;
+}
+
+
 int NtwkIOLink::get_url_from_reqheader(char *buf, int length, char **puri,
                                        int *uri_len, char **phost, int *host_len)
 {
-    const char *pBufEnd = (const char *)buf + length;
-    if (strncasecmp(buf, "GET ", 4) != 0 &&
-        strncasecmp(buf, "POST", 4) != 0 &&
-        strncasecmp(buf, "HEAD", 4) != 0)
-    {
-        LS_DBG_L(this, "get_url_from_reqheader not support method: %.*s.",
-                 4, buf);
+    if (!buf || length <= 0 || !puri || !uri_len || !phost || !host_len)
         return LS_FAIL;
-    }
-
-    char *pStart = strcasestr(buf, (const char *)"host:");
-    if (!pStart || pBufEnd - pStart < 6)
+    char *pBufEnd = buf + length;
+    char *pLf = (char *)memchr(buf, '\n', length);
+    if (!pLf || pLf == buf || pLf[-1] != '\r')
         return -2;
+    char *pLineEnd = pLf - 1;
+    char *pMethodEnd = (char *)memchr(buf, ' ', pLineEnd - buf);
+    if (!pMethodEnd)
+        return LS_FAIL;
+    int methodLen = pMethodEnd - buf;
+    if (!((methodLen == 3 && memcmp(buf, "GET", 3) == 0)
+          || (methodLen == 4 && memcmp(buf, "POST", 4) == 0)
+          || (methodLen == 4 && memcmp(buf, "HEAD", 4) == 0)))
+        return LS_FAIL;
 
-    *phost = pStart + 5;
-    char *pEnd = (char *)memchr(*phost, '\n', pBufEnd - *phost);
-    if (!pEnd)
+    *puri = pMethodEnd + 1;
+    char *pTargetEnd = (char *)memchr(*puri, ' ', pLineEnd - *puri);
+    if (!pTargetEnd || *puri == pTargetEnd || **puri != '/')
         return -3;
-
-    *pEnd = 0x00;
-    *phost = StringTool::strTrim(*phost);
-    *host_len = strlen(*phost);
-
-    *puri = buf + 4;
-    //Must remove the leading space to avoid pEnd to become it.
-    skip_leading_space((const char **)puri);
-
-    //Only search the puri(buf +4) to phost area for space
-    pEnd = (char *)memchr(*puri, ' ', *phost - *puri);
-    if (!pEnd)
+    const char *pProtocol = pTargetEnd + 1;
+    if (pLineEnd - pProtocol != 8
+        || memcmp(pProtocol, "HTTP/1.", 7) != 0
+        || (pProtocol[7] != '0' && pProtocol[7] != '1'))
         return -4;
+    for (const unsigned char *p = (const unsigned char *)*puri;
+         p < (const unsigned char *)pTargetEnd; ++p)
+        if (*p < 0x21 || *p > 0x7e)
+            return -5;
+    *uri_len = pTargetEnd - *puri;
 
-    skip_leading_space((const char **)&pEnd);
-    if (strncasecmp(pEnd, "HTTP/", 5) != 0)
-        return -5;
-
-    *pEnd = 0x00; //set 0 to end of the puri
-    *puri = StringTool::strTrim(*puri);
-    *uri_len = strlen(*puri);
+    bool foundHost = false;
+    bool headerDone = false;
+    char *pLine = pLf + 1;
+    while (pLine < pBufEnd)
+    {
+        pLf = (char *)memchr(pLine, '\n', pBufEnd - pLine);
+        if (!pLf || pLf == pLine || pLf[-1] != '\r')
+            return -6;
+        pLineEnd = pLf - 1;
+        if (pLineEnd == pLine)
+        {
+            headerDone = true;
+            break;
+        }
+        char *pColon = (char *)memchr(pLine, ':', pLineEnd - pLine);
+        if (!pColon || pColon == pLine
+            || pColon[-1] == ' ' || pColon[-1] == '\t')
+            return -7;
+        if (pColon - pLine == 4 && strncasecmp(pLine, "Host", 4) == 0)
+        {
+            if (foundHost)
+                return -8;
+            char *pValue = pColon + 1;
+            while (pValue < pLineEnd
+                   && (*pValue == ' ' || *pValue == '\t'))
+                ++pValue;
+            while (pLineEnd > pValue
+                   && (pLineEnd[-1] == ' ' || pLineEnd[-1] == '\t'))
+                --pLineEnd;
+            if (!isSafeRedirectAuthority(pValue, pLineEnd - pValue))
+                return -9;
+            *phost = pValue;
+            *host_len = pLineEnd - pValue;
+            foundHost = true;
+        }
+        pLine = pLf + 1;
+    }
+    if (!foundHost || !headerDone)
+        return -2;
     return 0;
 }
 

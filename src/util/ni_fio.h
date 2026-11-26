@@ -28,6 +28,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,7 @@ extern int nio_writev(int fd, const struct iovec *pIov, int count);
 extern int nio_pwrite(int fd, const void *pBuf, int len, off_t offset);
 extern off_t nio_lseek(int fildes, off_t offset, int whence);
 extern int nio_stat(const char *pathname, struct stat *st);
+extern FILE *nio_fopen_for_read(const char *path);
 
 #ifdef __cplusplus
 }

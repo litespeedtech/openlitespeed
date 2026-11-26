@@ -42,6 +42,7 @@ class ZstdBuf : public Compressor
     int             m_iLevel;
     int             m_iLastRet;     //last return code from ZSTD_compressStream2/decompressStream
 
+    void setEncoderParams();
     int process(ZSTD_EndDirective op);
     int compress(const char *pBuf, int len);
     int decompress(const char *pBuf, int len);

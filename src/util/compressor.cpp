@@ -47,7 +47,7 @@ int Compressor::processFile(int type, const char *pFileName,
 {
     int fd;
     int ret = 0;
-    fd = open(pFileName, O_RDONLY);
+    fd = open(pFileName, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
         return LS_FAIL;
     VMemBuf gzFile;

@@ -316,6 +316,7 @@ class Util
     /**
      *
      * @since 1.14.3
+     * @since 1.17.13.0  Avoid a PHP 8.5 deprecation notice.
      *
      * @param string $url
      * @param bool   $headerOnly
@@ -326,7 +327,16 @@ class Util
         $url,
         $headerOnly = false )
     {
+        /* Set first, or PHP 8.5 flags the read below even if unreached;
+         * file_get_contents() still overwrites it. */
+        $http_response_header = array();
+
         if ( ini_get('allow_url_fopen') ) {
+            /* So a non-HTTP URL cannot return an earlier request's headers. */
+            if ( function_exists('http_clear_last_response_headers') ) {
+                http_clear_last_response_headers();
+            }
+
             /**
              * silence warning when OpenSSL missing while getting LSCWP ver
              * file.
@@ -336,7 +346,12 @@ class Util
             if ( $url_content !== false ) {
 
                 if ( $headerOnly ) {
-                    return implode("\n", $http_response_header);
+                    $headers = function_exists('http_get_last_response_headers')
+                        ? http_get_last_response_headers()
+                        : $http_response_header;
+
+                    /* Null on 8.4+ when no HTTP headers were received. */
+                    return implode("\n", $headers ?: array());
                 }
 
                 return $url_content;
@@ -349,6 +364,7 @@ class Util
     /**
      *
      * @since 1.14.3
+     * @since 1.17.13.0  Skip curl_close() on PHP 8.0+.
      *
      * @param string $url
      * @param bool   $headerOnly
@@ -374,7 +390,11 @@ class Util
             );
 
             $url_content = curl_exec($ch);
-            curl_close($ch);
+
+            /* curl_close() is a no-op since PHP 8.0, deprecated in 8.5. */
+            if ( PHP_VERSION_ID < 80000 ) {
+                curl_close($ch);
+            }
 
             if ( $url_content !== false ) {
                 return $url_content;
@@ -668,15 +688,9 @@ class Util
      * name supplied out of band through an extra field is not visible here
      * and is handled by extraFieldRewritesName().
      *
-     * The name in the *local* header is not inspected anywhere, and does not
-     * need to be: when the two disagree unzip(1) warns ("mismatching 'local'
-     * filename"), writes the member under the central name, and exits 1. The
-     * central name is the one maskExtractedModes() looks up, so the mask
-     * still lands on the file that was written -- but only because that pass
-     * runs before the exit status is examined. Verified against unzip 6.00
-     * with a 0x7075 field in the local header alone, including one naming
-     * '../escaped.txt': the member is written as the central name at 0644 and
-     * nothing lands outside the destination.
+     * The *local* header name need not be checked here: unzipFileWithCli()
+     * refuses any member whose local name differs from the central one (see
+     * getZipEntryInfo()).
      *
      * @since 1.17.11
      *
@@ -781,39 +795,22 @@ class Util
      * would make the extracted tree depend on how the process was launched.
      * A fixed '~0022' does not.
      *
-     * Note that unzip(1) already clears the setuid/setgid bits unless '-K' is
-     * in the effective option set, so only the write bits need handling.
-     * unzipFileWithCli() never passes '-K' and clears the environment
-     * variables that could supply it.
+     * setuid/setgid are cleared too, by always chmod()ing a member with
+     * either. Info-ZIP 6.00 drops them without '-K' (never passed, nor
+     * through the cleared environment); busybox keeps them as root. File
+     * members with them are refused, so this covers directory members.
      *
-     * The sticky bit is the one exception, and it is implementation-specific:
-     * Info-ZIP 6.00 discards it along with setuid/setgid, while busybox's
-     * unzip applet preserves it even with no options or environment set at
-     * all (a member stored 01755 comes out 01755, and a 041777 directory
-     * member 01777). It is not added to the mask, because unlike
-     * setuid/setgid it grants no access: on a directory it only restricts
-     * deletion to the owner, which is more restrictive than the same mode
-     * without it, and on a regular file Linux ignores it. busybox does strip
-     * setuid/setgid on both files and directories, so the bits that would
-     * matter are gone under either implementation.
+     * The sticky bit grants no access and is neither masked nor preserved:
+     * busybox keeps it, but chmod() below passes only the low 0777, so it
+     * survives only where no chmod() is needed (01755 stays, 01766 becomes
+     * 0744). Build nothing on it.
      *
-     * Note that not masking it is not the same as preserving it. chmod()
-     * below is passed the low 0777 only, so where it fires at all it clears
-     * every high bit as a side effect -- a busybox-extracted 01766 member
-     * becomes 0744, losing the sticky bit, while a 01755 member keeps it
-     * because no write bit needed clearing and the chmod() is skipped.
-     * Measured both ways. Whether the bit survives therefore depends on the
-     * member's write bits, which is acceptable only because the bit is
-     * inert here; nothing should be built on it either way.
-     *
-     * Scope: only the archive's own members are masked. Intermediate
-     * directories that no member names are created by unzip(1) from the
-     * umask rather than from the archive -- identical to what
-     * ZipArchive::extractTo() does with them -- so they are already at
-     * parity and are left alone. Synthesising those parent paths here would
-     * mean chmod()ing paths the preflight never validated.
+     * Scope: only the archive's own members. createEntryDirectories() makes
+     * every directory before unzip(1) runs; directory members are still
+     * visited in case an unzip(1) chmod()s an existing one.
      *
      * @since 1.17.11
+     * @since 1.17.13.0 Also clears setuid/setgid.
      *
      * @param string   $realDest    Resolved destination, trailing slash.
      * @param string[] $entryNames  Archive entry names.
@@ -845,8 +842,72 @@ class Util
 
             $masked = $perms & 0777 & ~0022;
 
-            if ( $masked !== ($perms & 0777) ) {
+            if ( $masked !== ($perms & 0777) || ($perms & 06000) ) {
                 @chmod($path, $masked);
+            }
+        }
+    }
+
+    /**
+     * Create, at 0755 under the umask, every directory unzip(1) would create
+     * for $entryNames under $realDest: each directory member and each parent
+     * of a member. The names have passed the preflight, so they resolve
+     * inside $realDest and unzip(1) writes them verbatim.
+     *
+     * unzip(1) can create a directory world-writable in a tree every local
+     * user can traverse (/usr/src/litespeed-wp-plugin). maskExtractedModes()
+     * runs too late to undo a file planted meanwhile, and skips parents no
+     * member names:
+     *   - BusyBox up to 1.27.2 makes a file's last missing parent 0777
+     *     whatever the umask;
+     *   - BusyBox without FEATURE_UNZIP_CDF makes every directory member
+     *     0777;
+     *   - any unzip(1) honours a directory member stored 0777.
+     * None chmod()s a directory that already exists (BusyBox 1.23.2 to
+     * 1.36.1, Info-ZIP 6.00), so directories come out 0755 under the umask,
+     * as with ZipArchive::extractTo().
+     *
+     * Nothing is created beneath a symlink or a non-directory; unzip(1)
+     * handles (or fails on) those as before.
+     *
+     * @since 1.17.13.0
+     *
+     * @param string   $realDest    Resolved destination, trailing slash.
+     * @param string[] $entryNames  Archive entry names.
+     *
+     * @return void
+     */
+    private static function createEntryDirectories(
+              $realDest,
+        array $entryNames )
+    {
+        $made = [];
+
+        foreach ( $entryNames as $entryName ) {
+            $parts = explode('/', rtrim($entryName, '/'));
+
+            if ( substr($entryName, -1) !== '/' ) {
+                array_pop($parts);
+            }
+
+            $rel = '';
+
+            foreach ( $parts as $part ) {
+                $rel = ($rel === '') ? $part : "$rel/$part";
+
+                if ( isset($made[$rel]) ) {
+                    continue;
+                }
+
+                $path = $realDest . $rel;
+
+                if ( is_link($path)
+                        || (!is_dir($path) && !@mkdir($path, 0755)) ) {
+
+                    break;
+                }
+
+                $made[$rel] = true;
             }
         }
     }
@@ -879,8 +940,9 @@ class Util
      * neither able to say what follows it.
      *
      * @since 1.17.11
+     * @since 1.17.13.0 Also applied to the local header's block.
      *
-     * @param string $extra  Central header extra field block.
+     * @param string $extra  Central or local header extra field block.
      *
      * @return bool
      */
@@ -903,10 +965,229 @@ class Util
     }
 
     /**
+     * Report whether the extra field block $extra carries an ASi Unix field
+     * (0x756e). When the mode bits of the central external attributes are 0,
+     * Info-ZIP unzip 6.00 takes the mode from this field, so a member that
+     * getZipEntryInfo() reads as mode 0 can still be written as a symlink.
+     * Like 0x7075, the field is refused on sight rather than parsed. No
+     * wordpress.org LSCWP, Dash Notifier or translation package checked
+     * carries one. A block that does not tile is refused by
+     * extraFieldRewritesName().
+     *
+     * @since 1.17.13.0
+     *
+     * @param string $extra  Central or local header extra field block.
+     *
+     * @return bool
+     */
+    private static function extraFieldSetsUnixMode( $extra )
+    {
+        $len = strlen($extra);
+        $pos = 0;
+
+        while ( $pos + 4 <= $len ) {
+            $field = unpack('vid/vsize', substr($extra, $pos, 4));
+
+            if ( $field['id'] === 0x756e ) {
+                return true;
+            }
+
+            $pos += 4 + $field['size'];
+        }
+
+        return false;
+    }
+
+    /**
+     * Read the fixed part of the local header at $offset. The header, its
+     * name and its extra field block must lie wholly before the central
+     * directory at $cdOffset.
+     *
+     * @since 1.17.13.0
+     *
+     * @param resource  $fp
+     * @param int|float $offset    The central record's local header offset.
+     * @param int|float $cdOffset
+     *
+     * @return array|false  [ 'offset' => int|float, 'end' => int|float,
+     *     'nameLen' => int, 'extraLen' => int, 'flags' => int,
+     *     'method' => int, 'compSize' => int|float,
+     *     'uncompSize' => int|float ], 'end' being the offset just past the
+     *     extra field block.
+     */
+    private static function readLocalHeaderLengths( $fp, $offset, $cdOffset )
+    {
+        if ( fseek($fp, $offset) !== 0 ) {
+            return false;
+        }
+
+        $fixed = fread($fp, 30);
+
+        if ( !is_string($fixed)
+                || strlen($fixed) !== 30
+                || substr($fixed, 0, 4) !== "PK\x03\x04" ) {
+
+            return false;
+        }
+
+        $hdr = unpack(
+            'vflags/vmethod/x8/VcompSize/VuncompSize/vnameLen/vextraLen',
+            substr($fixed, 6, 24)
+        );
+        $end = $offset + 30 + $hdr['nameLen'] + $hdr['extraLen'];
+
+        if ( $end > $cdOffset ) {
+            return false;
+        }
+
+        return [
+            'offset'     => $offset,
+            'end'        => $end,
+            'nameLen'    => $hdr['nameLen'],
+            'extraLen'   => $hdr['extraLen'],
+            'flags'      => $hdr['flags'],
+            'method'     => $hdr['method'],
+            'compSize'   => $hdr['compSize'],
+            'uncompSize' => $hdr['uncompSize'],
+        ];
+    }
+
+    /**
+     * True when the deflated member $local has a zip signature where a
+     * linear walker resumes if its stream ends early.
+     *
+     * BusyBox's inflater reads input in 16380-byte chunks (bytebuffer_max -
+     * 4 in decompress_gunzip.c, 1.23 to 1.36 at least) and stops at the
+     * stream end without seeking to the declared end, so after an early end
+     * the walker reads its next header at data start + k*16380: a member no
+     * central record lists, which tiling cannot see. BusyBox 1.23.2, 1.26.2
+     * and 1.30.1 without FEATURE_UNZIP_CDF wrote it as root with the next
+     * central record's mode (a setuid-root file), 1.23.2 at any path.
+     *
+     * Only boundaries strictly inside the declared data matter. All four
+     * signatures are refused, since the walker acts on each. A valid member
+     * whose data holds one on a boundary (a nested zip in a stored block)
+     * is refused too, failing closed.
+     *
+     * $compSize must be the central size: a streamed member (bit 3) has 0 in
+     * the local header, and the walker inflates by the central size.
+     *
+     * @since 1.17.13.0
+     *
+     * @param resource  $fp
+     * @param array     $local     As returned by readLocalHeaderLengths().
+     * @param int|float $compSize  The central record's compressed size.
+     *
+     * @return bool
+     */
+    private static function deflateHidesLocalHeader(
+              $fp,
+        array $local,
+              $compSize )
+    {
+        $size = $compSize;
+        $base = $local['end'];
+
+        for ( $off = 16380; $off < $size; $off += 16380 ) {
+
+            if ( fseek($fp, $base + $off) !== 0 ) {
+                return true;
+            }
+
+            $sig = fread($fp, 4);
+
+            /* Past EOF: the caller bounds the data by the central directory,
+             * so this cannot happen; fail closed if it does. */
+            if ( !is_string($sig) || strlen($sig) !== 4 ) {
+                return true;
+            }
+
+            if ( $sig === "PK\x03\x04"
+                    || $sig === "PK\x01\x02"
+                    || $sig === "PK\x05\x06"
+                    || $sig === "PK\x07\x08" ) {
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Return the offset just past the data of the member whose local header
+     * is $local and central record $header, plus its data descriptor when
+     * bit 3 is set (never Zip64; Zip64 is refused).
+     *
+     * The descriptor must carry its PK\7\8 signature (16 bytes), or false is
+     * returned. A linear walker skips a descriptor only on that signature,
+     * so an unsigned one could start with PK\3\4: a local header this
+     * preflight never sees (BusyBox 1.26.2 wrote it; 1.23.2 outside the
+     * destination). Such a walker fails on an unsigned descriptor anyway;
+     * zip(1), Java, Python's zipfile and libzip write the signature, and no
+     * wordpress.org package sets bit 3.
+     *
+     * @since 1.17.13.0
+     *
+     * @param resource $fp
+     * @param array    $local   As returned by readLocalHeaderLengths().
+     * @param array    $header  The member's central record.
+     *
+     * @return int|float|false
+     */
+    private static function localMemberEnd( $fp, array $local, array $header )
+    {
+        $end = $local['end'] + $header['compSize'];
+
+        if ( !($header['flags'] & 0x0008) ) {
+            return $end;
+        }
+
+        if ( fseek($fp, $end) !== 0 || fread($fp, 4) !== "PK\x07\x08" ) {
+            return false;
+        }
+
+        return $end + 16;
+    }
+
+    /**
+     * Read the name and extra field block of the local header $local, as
+     * returned by readLocalHeaderLengths().
+     *
+     * @since 1.17.13.0
+     *
+     * @param resource $fp
+     * @param array    $local
+     *
+     * @return string[]|false  [ name, extra field block ].
+     */
+    private static function readLocalHeaderName( $fp, array $local )
+    {
+        if ( fseek($fp, $local['offset'] + 30) !== 0 ) {
+            return false;
+        }
+
+        /* fread() of 0 bytes is a ValueError on PHP 8. */
+        $name  = ($local['nameLen'] > 0) ? fread($fp, $local['nameLen']) : '';
+        $extra = ($local['extraLen'] > 0) ? fread($fp, $local['extraLen']) : '';
+
+        if ( !is_string($name)
+                || !is_string($extra)
+                || strlen($name) !== $local['nameLen']
+                || strlen($extra) !== $local['extraLen'] ) {
+
+            return false;
+        }
+
+        return [ $name, $extra ];
+    }
+
+    /**
      * Read the central directory of $zipFile and return one entry per member
      * as [ 'name' => string, 'isSymlink' => bool, 'nameRewritten' => bool,
-     * 'isEncrypted' => bool ]. Returns false when the archive cannot be
-     * parsed.
+     * 'isEncrypted' => bool, 'isSetIdFile' => bool,
+     * 'localNameDiffers' => bool, 'setsUnixMode' => bool ]. Returns false
+     * when the archive fails any check below.
      *
      * The central directory is parsed directly rather than shelled out to
      * zipinfo because this runs precisely when ext-zip is missing, and
@@ -917,10 +1198,19 @@ class Util
      * lists as, for example, 'RWED,RWED,RWED' for the VMS host.
      *
      * @since 1.17.11
+     * @since 1.17.13.0 Added 'isSetIdFile', 'localNameDiffers'
+     *   and 'setsUnixMode'; checks local extra fields; refuses non-tiling
+     *   local headers, unsigned data descriptors, methods other than stored
+     *   and deflate, deflate chunk-boundary signatures, and end records that
+     *   disagree or do not end the file within its last 64KiB.
      *
      * @param string $zipFile
      *
      * @return array[]|false
+     *
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
      */
     private static function getZipEntryInfo( $zipFile )
     {
@@ -950,9 +1240,56 @@ class Util
         }
 
         $eocd = unpack(
-            'vdiskNo/vcdDiskNo/vdiskEntries/vtotalEntries/VcdSize/VcdOffset',
-            substr($tail, $eocdPos + 4, 16)
+            'vdiskNo/vcdDiskNo/vdiskEntries/vtotalEntries/VcdSize/VcdOffset/vcommentLen',
+            substr($tail, $eocdPos + 4, 18)
         );
+
+        /**
+         * The record must end the file exactly (its comment length covers
+         * every trailing byte) and start within the last 64KiB, as every
+         * writer produces. BusyBox searches only the last 64KiB, so a record
+         * further back (a 65515+ byte comment) makes it walk local headers
+         * from offset 0 instead of the central directory checked here
+         * (1.36.1 aborts with "short read"; other builds untested).
+         */
+        if ( $eocd['commentLen'] !== $tailLen - $eocdPos - 22
+                || $tailLen - $eocdPos > 65536 ) {
+
+            fclose($fp);
+
+            return false;
+        }
+
+        /**
+         * Every other end record in the tail must name the same central
+         * directory. BusyBox's find_cdf_offset() may use another record from
+         * its last-64KiB scan (1.20.2 the first signature, 1.23.2 the first
+         * whose cdf_offset lies before it, 1.26.2 the last such), reading
+         * only its cdf_offset. A disagreeing one feeds the extractor member
+         * sizes from an unchecked central directory (a streamed member's
+         * compSize of 0 walked 1.23.2 onto a hidden header, written outside
+         * $dest). Not narrowed to the records some build would accept (they
+         * disagree; 1.24/1.25 unchecked), so a nested zip's end record held
+         * verbatim in the last 64KiB is refused too.
+         */
+        for ( $pos = strpos($tail, "PK\x05\x06");
+                $pos !== false && $pos < $eocdPos;
+                $pos = strpos($tail, "PK\x05\x06", $pos + 1) ) {
+
+            $other = unpack('VcdOffset', substr($tail, $pos + 16, 4));
+
+            if ( $other['cdOffset'] !== $eocd['cdOffset'] ) {
+                fclose($fp);
+
+                Logger::debug(
+                    "$zipFile has end-of-central-directory records naming "
+                        . 'different central directories - extraction '
+                        . 'aborted.'
+                );
+
+                return false;
+            }
+        }
 
         /**
          * Zip64 stores the real counts in a separate record. Fail closed
@@ -1059,14 +1396,17 @@ class Util
 
         fseek($fp, $eocd['cdOffset']);
         $cd = fread($fp, $eocd['cdSize']);
-        fclose($fp);
 
         $entries = [];
+        $locals  = [];
         $offset  = 0;
+        $expect  = 0;
 
         for ( $i = 0; $i < $eocd['totalEntries']; $i++ ) {
 
             if ( substr($cd, $offset, 4) !== "PK\x01\x02" ) {
+                fclose($fp);
+
                 return false;
             }
 
@@ -1078,12 +1418,16 @@ class Util
             );
 
             if ( $header === false ) {
+                fclose($fp);
+
                 return false;
             }
 
             $name = substr($cd, $offset + 46, $header['nameLen']);
 
             if ( strlen($name) !== $header['nameLen'] ) {
+                fclose($fp);
+
                 return false;
             }
 
@@ -1094,6 +1438,110 @@ class Util
             );
 
             if ( strlen($extra) !== $header['extraLen'] ) {
+                fclose($fp);
+
+                return false;
+            }
+
+            /**
+             * Only stored (0) and deflated (8) members. BusyBox can be built
+             * with bzip2, LZMA and XZ (12, 14, 95), whose decoders read in
+             * their own sizes, so a stream that ends early can leave the
+             * linear walk below at an offset deflateHidesLocalHeader() never
+             * checks. wordpress.org packages use only 0 and 8. Logged apart
+             * from the caller's generic failure, since this refuses valid
+             * archives too.
+             */
+            if ( $header['method'] !== 0 && $header['method'] !== 8 ) {
+                fclose($fp);
+
+                Logger::debug(
+                    "Member in $zipFile uses compression method "
+                        . "{$header['method']}, not stored or deflate - "
+                        . 'extraction aborted.'
+                );
+
+                return false;
+            }
+
+            /**
+             * Require the local headers to tile [0, cdOffset) in central
+             * directory order: each where the previous member's data and
+             * descriptor end, its data before the central directory,
+             * matching its central record's bit 3, method and, without bit
+             * 3, both sizes.
+             *
+             * BusyBox before 1.27, and later builds without
+             * FEATURE_UNZIP_CDF, walk the local headers from offset 0 and
+             * give the N-th the N-th central record's mode. An unlisted or
+             * reordered header, or one inside a member's data, was extracted
+             * unchecked: a setuid-root file under 1.26.2 as root and, before
+             * 1.24 (no '../' stripping), a file at any path. Tiling makes that
+             * walk meet exactly the headers checked here, given that:
+             *   - the member is stored or deflated (above);
+             *   - descriptors carry their signature (localMemberEnd());
+             *   - a stored member has equal sizes, since the walk copies it
+             *     by its uncompressed size (an encrypted one is exempt: its
+             *     12-byte header makes them differ, and it is refused anyway);
+             *   - a deflated stream does not end early at a chunk boundary
+             *     (deflateHidesLocalHeader()).
+             *
+             * Tiling also bounds the name and extra reads below (500 records
+             * on one 64KiB extra field took 15 seconds). zip(1), ZipArchive,
+             * Python's zipfile and the wordpress.org packages all tile;
+             * prepended (self-extracting) data does not and is refused.
+             */
+            $local = ($header['localOffset'] === $expect)
+                ? self::readLocalHeaderLengths(
+                    $fp,
+                    $header['localOffset'],
+                    $eocd['cdOffset']
+                )
+                : false;
+
+            if ( $local === false
+                    || $local['end'] + $header['compSize'] > $eocd['cdOffset']
+                    || ($local['flags'] & 0x0008) !== ($header['flags'] & 0x0008)
+                    || $local['method'] !== $header['method']
+                    || ($header['method'] === 0
+                        && !($header['flags'] & 0x0001)
+                        && $header['compSize'] !== $header['uncompSize'])
+                    || (!($header['flags'] & 0x0008)
+                        && ($local['compSize'] !== $header['compSize']
+                            || $local['uncompSize'] !== $header['uncompSize'])) ) {
+
+                fclose($fp);
+
+                return false;
+            }
+
+            /**
+             * Last, so only an otherwise valid member gets this message. Logged
+             * apart, as above, since it refuses some valid members too.
+             */
+            if ( $local['method'] === 8
+                    && self::deflateHidesLocalHeader(
+                        $fp,
+                        $local,
+                        $header['compSize']
+                    ) ) {
+
+                fclose($fp);
+
+                Logger::debug(
+                    "Deflated member in $zipFile has a zip signature at a "
+                        . 'read-chunk boundary - extraction aborted.'
+                );
+
+                return false;
+            }
+
+            $locals[] = $local;
+            $expect   = self::localMemberEnd($fp, $local, $header);
+
+            if ( $expect === false ) {
+                fclose($fp);
+
                 return false;
             }
 
@@ -1103,6 +1551,10 @@ class Util
              * 32-bit builds, where 'V' can widen to a float. The host byte is
              * deliberately ignored: unzip(1) keys off these bits, so testing
              * them alone cannot be sidestepped by forging the host.
+             *
+             * When they are 0, unzip(1) takes the mode from an ASi Unix
+             * extra field instead; such members are flagged 'setsUnixMode'
+             * and refused, so these bits are the mode unzip(1) applies.
              *
              * Only S_IFLNK is singled out. The other non-regular types are
              * not filtered because unzip(1) cannot create them: it links
@@ -1116,13 +1568,25 @@ class Util
              * so a "regular files only" test would fail closed on packages
              * built that way.
              */
-            $mode = ( (int) floor($header['extAttr'] / 65536) ) & 0xF000;
+            $unixMode = (int) floor($header['extAttr'] / 65536);
+            $mode     = $unixMode & 0xF000;
+
+            /**
+             * A setuid/setgid bit on anything unzip(1) writes as a file. As
+             * in unzip(1), a trailing '/' in the name, not the type bits,
+             * makes a directory.
+             */
+            $isSetIdFile = ($unixMode & 06000) !== 0
+                && substr($name, -1) !== '/';
 
             $entries[] = [
-                'name'          => $name,
-                'isSymlink'     => ($mode === 0xA000),
-                'nameRewritten' => self::extraFieldRewritesName($extra),
-                'isEncrypted'   => (bool) ($header['flags'] & 0x0001),
+                'name'             => $name,
+                'isSymlink'        => ($mode === 0xA000),
+                'nameRewritten'    => self::extraFieldRewritesName($extra),
+                'isEncrypted'      => (bool) ($header['flags'] & 0x0001),
+                'isSetIdFile'      => $isSetIdFile,
+                'localNameDiffers' => false,
+                'setsUnixMode'     => self::extraFieldSetsUnixMode($extra),
             ];
 
             $offset += 46 + $header['nameLen'] + $header['extraLen']
@@ -1135,10 +1599,46 @@ class Util
          * of records rather than stopping at totalEntries, so a record left
          * beyond the declared count is extracted while never being inspected
          * above -- the same preflight bypass as a mismatched cdOffset.
+         *
+         * Then require the last member to end at the central directory, so
+         * no unlisted local header follows the listed ones.
          */
-        if ( $offset !== $eocd['cdSize'] ) {
+        if ( $offset !== $eocd['cdSize'] || $expect !== $eocd['cdOffset'] ) {
+            fclose($fp);
+
             return false;
         }
+
+        /**
+         * Info-ZIP writes the central name (warning and exiting 1 on a
+         * mismatch, after writing the member); BusyBox writes the local one,
+         * trailing '/' included, with the central mode. Every check and the
+         * mask key off the central name, so unzipFileWithCli() requires the
+         * two to agree byte for byte, and a 0x7075 or 0x756e field in the
+         * local header is refused like a central one.
+         */
+        foreach ( $locals as $i => $local ) {
+            $localName = self::readLocalHeaderName($fp, $local);
+
+            if ( $localName === false ) {
+                fclose($fp);
+
+                return false;
+            }
+
+            if ( self::extraFieldRewritesName($localName[1]) ) {
+                $entries[$i]['nameRewritten'] = true;
+            }
+
+            if ( self::extraFieldSetsUnixMode($localName[1]) ) {
+                $entries[$i]['setsUnixMode'] = true;
+            }
+
+            $entries[$i]['localNameDiffers'] =
+                ($localName[0] !== $entries[$i]['name']);
+        }
+
+        fclose($fp);
 
         return $entries;
     }
@@ -1151,8 +1651,9 @@ class Util
      * is built with '--disable-all' and never includes ext-zip.
      *
      * The archive is inspected before anything is written. Every entry must
-     * resolve inside $realDest and must be written by unzip(1) under its own
-     * name; symlink and encrypted members are rejected outright.
+     * carry the same name in its local and central headers, resolve inside
+     * $realDest and be written by unzip(1) under that name; symlink,
+     * encrypted and setuid/setgid file members are rejected outright.
      *
      * Note that unzip(1) already strips '../' components and leading '/'
      * from member names by itself, so the containment pass is defense in
@@ -1179,10 +1680,17 @@ class Util
      * under Context::LOCAL_PLUGIN_DIR ('/usr/src/litespeed-wp-plugin'),
      * created mode 0755 beneath root-owned '/usr/src', and the file is
      * written by the wget(1) immediately preceding each call. An
-     * unprivileged user cannot replace a path in that tree, so there is no
-     * one to win the race.
+     * unprivileged user cannot replace $zipFile or its directory, so there
+     * is no one to win the race. That does not cover directories inside
+     * $dest left world-writable by an earlier extraction (see
+     * createEntryDirectories()).
      *
      * @since 1.17.11
+     * @since 1.17.13.0 Refuses setuid/setgid file members and
+     *   members whose local and central header names differ; creates every
+     *   directory before unzip(1) runs; clears the stat cache before masking;
+     *   refuses members whose path unzip(1) would truncate or cannot create;
+     *   refuses members carrying an ASi Unix (0x756e) extra field.
      *
      * @param string $zipFile
      * @param string $dest
@@ -1197,6 +1705,12 @@ class Util
      * @throws LSCMException  Thrown indirectly by Logger::debug() call.
      * @throws LSCMException  Thrown indirectly by Logger::debug() call.
      * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by Logger::debug() call.
+     * @throws LSCMException  Thrown indirectly by self::getZipEntryInfo()
+     *     call.
      */
     private static function unzipFileWithCli( $zipFile, $dest, $realDest )
     {
@@ -1219,11 +1733,60 @@ class Util
 
         $entryNames = [];
 
+        /**
+         * unzip(1) gets $dest; createEntryDirectories() and
+         * maskExtractedModes() use $realDest. Check the longer.
+         */
+        $prefixLen = max(strlen($realDest), strlen(rtrim($dest, '/')) + 1);
+
         foreach ( $entries as $entry ) {
+
+            /**
+             * See getZipEntryInfo(). A member stored as 'd/' centrally (so
+             * not refused as setuid) and 'real' locally came out of BusyBox
+             * 1.30.0 as a 4755 file the mask never touched.
+             */
+            if ( $entry['localNameDiffers'] ) {
+                Logger::debug(
+                    "Local and central header names differ in $zipFile - "
+                        . 'extraction aborted.'
+                );
+
+                return false;
+            }
 
             if ( $entry['isSymlink'] ) {
                 Logger::debug(
                     "Symlink entry detected in $zipFile - extraction aborted."
+                );
+
+                return false;
+            }
+
+            /**
+             * Can make a member that reads as a plain file above extract as
+             * a symlink; see extraFieldSetsUnixMode().
+             */
+            if ( $entry['setsUnixMode'] ) {
+                Logger::debug(
+                    "Unix mode extra field detected in $zipFile - extraction "
+                        . 'aborted.'
+                );
+
+                return false;
+            }
+
+            /**
+             * busybox as root keeps setuid/setgid, leaving a setuid-root file
+             * until maskExtractedModes() runs. ZipArchive drops the bits; no
+             * wordpress.org package carries them. Directory members go to the
+             * mask instead (setgid only sets new entries' group; Linux ignores
+             * setuid), so a package built in a setgid directory still works.
+             */
+            if ( $entry['isSetIdFile'] ) {
+                Logger::debug(
+                    "Setuid/setgid file entry detected in $zipFile - "
+                        . 'extraction aborted.'
                 );
 
                 return false;
@@ -1284,8 +1847,35 @@ class Util
                 return false;
             }
 
+            /**
+             * Info-ZIP 6.00 truncates an over-long path instead of refusing
+             * it, so maskExtractedModes() misses the member and it keeps the
+             * archive's mode. A 4096+ byte name exits 1; a shorter one that
+             * reaches 4096 only with '$dest/' in front exits 0, so a 0666
+             * member was reported as success. 4000 leaves a margin for other
+             * unzip(1) builds; no plugin package comes close. A component
+             * over NAME_MAX (255) cannot be created, so it is refused rather
+             * than half-extracted.
+             */
+            $longestPart = max(
+                array_map('strlen', explode('/', $entry['name']))
+            );
+
+            if ( $prefixLen + strlen($entry['name']) >= 4000
+                    || $longestPart > 255 ) {
+
+                Logger::debug(
+                    "Entry name too long for unzip in $zipFile - extraction "
+                        . 'aborted.'
+                );
+
+                return false;
+            }
+
             $entryNames[] = $entry['name'];
         }
+
+        self::createEntryDirectories($realDest, $entryNames);
 
         $escZipFile = escapeshellarg($zipFile);
 
@@ -1318,13 +1908,15 @@ class Util
         );
 
         /**
-         * Masked before the exit status is examined, not after. unzip(1)
-         * writes members as it walks the archive and can still fail partway
-         * through -- a local/central filename mismatch, for example, warns
-         * and exits 1 having already written the member. Those members stay
-         * on disk (nothing here removes them), so masking only on success
-         * would leave them with the archive-supplied mode, which is the very
-         * parity gap this pass exists to close.
+         * PHP caches the last stat(); without this the mask could read an
+         * existing directory's mode from before unzip(1) ran.
+         */
+        clearstatcache();
+
+        /**
+         * Masked before the exit status is examined: unzip(1) can fail after
+         * writing members (a bad CRC exits 2 once the member is written), and
+         * nothing removes them, so they would keep the archive-supplied mode.
          */
         self::maskExtractedModes($realDest, $entryNames);
 

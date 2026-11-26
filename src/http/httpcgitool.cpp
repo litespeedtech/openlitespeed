@@ -78,6 +78,123 @@ static int parseRespContentLength(const char *pValue, int valLen,
 }
 
 
+static bool isRespHeaderNameValid(const char *pName, int nameLen)
+{
+    if (nameLen <= 0)
+        return false;
+    const unsigned char *p = (const unsigned char *)pName;
+    const unsigned char *pEnd = p + nameLen;
+    for (; p < pEnd; ++p)
+    {
+        if ((*p >= '0' && *p <= '9')
+            || (*p >= 'A' && *p <= 'Z')
+            || (*p >= 'a' && *p <= 'z'))
+            continue;
+        switch (*p)
+        {
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            continue;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+
+static bool isRespHeaderValueValid(const char *pValue, int valLen)
+{
+    const unsigned char *p = (const unsigned char *)pValue;
+    const unsigned char *pEnd = p + valLen;
+    for (; p < pEnd; ++p)
+    {
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
+            return false;
+    }
+    return true;
+}
+
+
+static inline bool isHeaderOws(char ch)
+{
+    return ch == ' ' || ch == '\t';
+}
+
+
+static bool isProxyAuthenticationField(const char *name, int len)
+{
+    return (len == 18 && strncasecmp(name, "Proxy-Authenticate", 18) == 0)
+           || (len == 25
+               && strncasecmp(name, "Proxy-Authentication-Info", 25) == 0);
+}
+
+
+static bool hasRespConnectionToken(const char *value, int valueLen,
+                                   const char *token, int tokenLen)
+{
+    const char *end = value + valueLen;
+    while (value < end)
+    {
+        const char *itemEnd = (const char *)memchr(value, ',', end - value);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        while (value < itemEnd && (*value == ' ' || *value == '\t'))
+            ++value;
+        const char *trimmedEnd = itemEnd;
+        while (trimmedEnd > value
+               && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+            --trimmedEnd;
+        if (trimmedEnd - value == tokenLen
+            && strncasecmp(value, token, tokenLen) == 0)
+            return true;
+        value = itemEnd + (itemEnd < end);
+    }
+    return false;
+}
+
+
+static int processRespConnectionTokens(HttpExtConnector *connector,
+                                       const char *value, int valueLen)
+{
+    const char *end = value + valueLen;
+    while (value < end)
+    {
+        const char *itemEnd = (const char *)memchr(value, ',', end - value);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        while (value < itemEnd && (*value == ' ' || *value == '\t'))
+            ++value;
+        const char *trimmedEnd = itemEnd;
+        while (trimmedEnd > value
+               && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+            --trimmedEnd;
+        int tokenLen = trimmedEnd - value;
+        if (tokenLen > 0)
+        {
+            if (!isRespHeaderNameValid(value, tokenLen)
+                || connector->addRespConnectionToken(value, tokenLen)
+                                                        == LS_FAIL)
+                return LS_FAIL;
+            HttpRespHeaders &headers = connector->getHttpSession()->getResp()
+                                                ->getRespHeaders();
+            HttpRespHeaders::INDEX index = HttpRespHeaders::getIndex(
+                                                value, tokenLen);
+            const char *existing;
+            int existingLen;
+            if (index != HttpRespHeaders::H_HEADER_END)
+                headers.del(index);
+            else if (headers.getHeader(value, tokenLen, &existing,
+                                       existingLen) == 0)
+                headers.del(value, tokenLen);
+        }
+        value = itemEnd + (itemEnd < end);
+    }
+    return LS_OK;
+}
+
+
 static int checkRespHeaderSize(HttpExtConnector *pExtConn, int nameLen,
                                int valLen)
 {
@@ -101,6 +218,28 @@ static int checkRespHeaderSize(HttpExtConnector *pExtConn, int nameLen,
 }
 
 
+static int processInvalidRespHeader(HttpExtConnector *pExtConn,
+                                    const char *pName, int nameLen, int valLen)
+{
+    int ret = checkRespHeaderSize(pExtConn, nameLen, valLen);
+    if (ret != LS_OK)
+        return ret;
+    if (pExtConn->getRespState() & HEC_RESP_PROXY)
+        return LS_FAIL;
+
+    // Do not hide invalid framing fields even for application backends.
+    HttpRespHeaders::INDEX index = HttpRespHeaders::getIndex(pName, nameLen);
+    if (index == HttpRespHeaders::H_CONTENT_LENGTH
+        || index == HttpRespHeaders::H_TRANSFER_ENCODING)
+        return LS_FAIL;
+
+    // Do not copy untrusted names or values containing controls into the log.
+    LS_WARN(pExtConn, "Ignoring malformed application response header "
+            "(name length: %d, value length: %d).", nameLen, valLen);
+    return LS_OK;
+}
+
+
 int HttpCgiTool::processContentType(HttpSession *pSession,
                                     const char *pValue, int valLen)
 {
@@ -118,7 +257,7 @@ int HttpCgiTool::processContentType(HttpSession *pSession,
         {
             const char *pEnd = pValue + valLen;
             ++p;
-            while (p < pEnd && isspace(*p))
+            while (p < pEnd && isHeaderOws(*p))
                 ++p;
             if (pEnd - p >= 8 && strncmp(p, "charset=", 8) == 0)
             {
@@ -130,19 +269,58 @@ int HttpCgiTool::processContentType(HttpSession *pSession,
 }
 
 
+//Classifies a Content-Encoding value holding a single coding. A list of
+//codings, e.g. "br, zstd", is OTHER: OLS can only undo or label one.
 int HttpCgiTool::parseContentEncoding(const char *pValue, int valLen)
 {
     if (!pValue || valLen <= 0)
         return UPSTREAM_ENCODING_OTHER;
-    if (valLen >= 4 && strncasecmp(pValue, "none", 4) == 0)
-        return UPSTREAM_ENCODING_NONE;
-    if (valLen >= 4 && strncasecmp(pValue, "gzip", 4) == 0)
-        return UPSTREAM_ENCODING_GZIP;
-    if (valLen >= 7 && strncasecmp(pValue, "deflate", 7) == 0)
-        return UPSTREAM_ENCODING_DEFLATE;
-    if (valLen >= 2 && strncasecmp(pValue, "br", 2) == 0)
-        return UPSTREAM_ENCODING_BR;
+    const char *pEnd = pValue + valLen;
+    while (pValue < pEnd && (*pValue == ' ' || *pValue == '\t'))
+        ++pValue;
+    while (pEnd > pValue && (pEnd[-1] == ' ' || pEnd[-1] == '\t'))
+        --pEnd;
+    valLen = pEnd - pValue;
+    switch (valLen)
+    {
+    case 2:
+        if (strncasecmp(pValue, "br", 2) == 0)
+            return UPSTREAM_ENCODING_BR;
+        break;
+    case 4:
+        if (strncasecmp(pValue, "gzip", 4) == 0)
+            return UPSTREAM_ENCODING_GZIP;
+        if (strncasecmp(pValue, "none", 4) == 0)
+            return UPSTREAM_ENCODING_NONE;
+        break;
+    case 6:
+        if (strncasecmp(pValue, "x-gzip", 6) == 0)
+            return UPSTREAM_ENCODING_GZIP;
+        break;
+    case 7:
+        if (strncasecmp(pValue, "deflate", 7) == 0)
+            return UPSTREAM_ENCODING_DEFLATE;
+        break;
+    case 8:
+        if (strncasecmp(pValue, "identity", 8) == 0)
+            return UPSTREAM_ENCODING_NONE;
+        break;
+    }
     return UPSTREAM_ENCODING_OTHER;
+}
+
+
+//Classifies all Content-Encoding fields of a response. Repeated fields form
+//one coding list, e.g. "gzip" then "zstd", so more than one is OTHER.
+int HttpCgiTool::getContentEncoding(HttpRespHeaders &headers)
+{
+    struct iovec iov[2];
+    int count = headers.getHeader(HttpRespHeaders::H_CONTENT_ENCODING, iov, 2);
+    if (count <= 0)
+        return UPSTREAM_ENCODING_NONE;
+    if (count > 1)
+        return UPSTREAM_ENCODING_OTHER;
+    return parseContentEncoding((const char *)iov[0].iov_base, iov[0].iov_len);
 }
 
 
@@ -152,7 +330,22 @@ int HttpCgiTool::processHeaderLine(HttpExtConnector *pExtConn,
 {
     HttpRespHeaders::INDEX index;
 
+    if (!isRespHeaderNameValid(pName, nameLen)
+        || !isRespHeaderValueValid(pValue, valLen))
+        return processInvalidRespHeader(pExtConn, pName, nameLen, valLen);
     index = HttpRespHeaders::getIndex(pName, nameLen);
+    if ((pExtConn->getRespState() & HEC_RESP_PROXY)
+        && index != HttpRespHeaders::H_CONTENT_LENGTH
+        && index != HttpRespHeaders::H_TRANSFER_ENCODING
+        && pExtConn->isRespConnectionToken(pName, nameLen))
+        return 0;
+    if ((pExtConn->getRespState() & HEC_RESP_PROXY)
+        && ((nameLen == 2 && strncasecmp(pName, "TE", 2) == 0)
+            || (nameLen == 7 && strncasecmp(pName, "Trailer", 7) == 0)))
+        return 0;
+    if ((pExtConn->getRespState() & HEC_RESP_PROXY)
+        && isProxyAuthenticationField(pName, nameLen))
+        return 0;
     if (index < HttpRespHeaders::H_HEADER_END)
         return processHeaderLine(pExtConn, index, pName, nameLen, pValue,
                                  valLen);
@@ -180,21 +373,29 @@ int HttpCgiTool::processHeaderLine(HttpExtConnector *pExtConn,
     if (pKeyEnd != NULL)
     {
         pValue = pKeyEnd + 1;
-        while ((pValue < pLineEnd) && isspace(*pValue))
+        while (pValue < pLineEnd && isHeaderOws(*pValue))
             ++pValue;
-        while ((pKeyEnd > pLineBegin) && isspace(pKeyEnd[-1]))
+        while (pKeyEnd > pLineBegin && isHeaderOws(pKeyEnd[-1]))
             --pKeyEnd;
         nameLen = pKeyEnd - pLineBegin;
         if (nameLen <= 0)
-            return 0;
+            return processInvalidRespHeader(pExtConn, pLineBegin, nameLen,
+                                            pLineEnd - pValue);
         index = HttpRespHeaders::getIndex(pLineBegin, nameLen);
     }
     else
     {
-        index = HttpRespHeaders::H_HEADER_END;
-        if (!isspace(*pLineBegin))
-            return 0;
+        return processInvalidRespHeader(pExtConn, pLineBegin, 0,
+                                        pLineEnd - pLineBegin);
     }
+    if (pKeyEnd != NULL
+        && (!isRespHeaderNameValid(pLineBegin, nameLen)
+            || !isRespHeaderValueValid(pValue, pLineEnd - pValue)))
+        return processInvalidRespHeader(pExtConn, pLineBegin, nameLen,
+                                        pLineEnd - pValue);
+    // Interim fields must not modify the final response or connection tokens.
+    if (status & HEC_RESP_INFORMATIONAL)
+        return 0;
     if (index == HttpRespHeaders::H_HEADER_END
         && (status & HEC_RESP_AUTHORIZED))
     {
@@ -235,6 +436,19 @@ int HttpCgiTool::processHeaderLine2(HttpExtConnector *pExtConn,
     HttpReq *pReq = pExtConn->getHttpSession()->getReq();
     int &status = pExtConn->getRespState();
     int tmpIndex;
+    int tmpLen;
+
+    if ((status & HEC_RESP_PROXY)
+        && index != HttpRespHeaders::H_CONTENT_LENGTH
+        && index != HttpRespHeaders::H_TRANSFER_ENCODING
+        && pExtConn->isRespConnectionToken(pName, nameLen))
+        return 0;
+
+    if ((status & HEC_RESP_PROXY)
+        && (index == HttpRespHeaders::H_UPGRADE
+            || (nameLen == 2 && strncasecmp(pName, "TE", 2) == 0)
+            || (nameLen == 7 && strncasecmp(pName, "Trailer", 7) == 0)))
+        return 0;
 
     switch (index)
     {
@@ -246,10 +460,16 @@ int HttpCgiTool::processHeaderLine2(HttpExtConnector *pExtConn,
     case HttpRespHeaders::H_CONTENT_ENCODING:
         if (pReq->getStatusCode() == SC_304)
             return 0;
-        switch (parseContentEncoding(pValue, valLen))
-        {
-        case UPSTREAM_ENCODING_NONE:
+        tmpIndex = parseContentEncoding(pValue, valLen);
+        if (tmpIndex == UPSTREAM_ENCODING_NONE)
             return 0;
+        //A repeated field appends to the coding list, e.g. "gzip" then
+        //"zstd", so the combined value is a stack OLS cannot decode.
+        if (pResp->getRespHeaders().getHeader(
+                HttpRespHeaders::H_CONTENT_ENCODING, &tmpLen) != NULL)
+            tmpIndex = UPSTREAM_ENCODING_OTHER;
+        switch (tmpIndex)
+        {
         case UPSTREAM_ENCODING_GZIP:
             pReq->orGzip(UPSTREAM_GZIP);
             break;
@@ -260,6 +480,11 @@ int HttpCgiTool::processHeaderLine2(HttpExtConnector *pExtConn,
             pReq->orBr(UPSTREAM_BR);
             break;
         default:
+            //An encoding OLS cannot decode, e.g. "zstd". Compressing it
+            //again would stack a second encoding on it, so pass it through.
+            //Also drop upstream bits an earlier field set.
+            pReq->andGzip(~(GZIP_ENABLED | UPSTREAM_GZIP | UPSTREAM_DEFLATE));
+            pReq->andBr(~(BR_ENABLED | UPSTREAM_BR));
             break;
         }
         break;
@@ -326,15 +551,38 @@ int HttpCgiTool::processHeaderLine2(HttpExtConnector *pExtConn,
         }
         return 0;
     case HttpRespHeaders::H_TRANSFER_ENCODING:
-        if (valLen == 7 && strncmp(pValue, "chunked", 7) == 0)
+        if ((status & HEC_RESP_PROXY) && pReq->noRespBody()
+            && pReq->getMethod() != HttpMethod::HTTP_HEAD
+            && pReq->getStatusCode() != SC_304)
+            return LS_FAIL;
+        if (valLen == 7 && strncasecmp(pValue, "chunked", 7) == 0)
         {
+            if ((status & HEC_RESP_PROXY)
+                && pExtConn->getRespContentLen() != LSI_BODY_SIZE_UNKNOWN)
+            {
+                //A repeated chunked coding is ambiguous.
+                if (!(status & HEC_RESP_CONT_LEN))
+                    return LS_FAIL;
+                //RFC 9112 6.3: Transfer-Encoding overrides Content-Length.
+                LS_DBG_L(pExtConn->getHttpSession()->getLogSession(),
+                         "Drop backend Content-Length sent with chunked "
+                         "Transfer-Encoding.");
+                status &= ~HEC_RESP_CONT_LEN;
+                pReq->clearContextState(RESP_CONT_LEN_SET);
+            }
             pResp->setContentLen(LSI_BODY_SIZE_CHUNK);
             pExtConn->setRespContentLen(LSI_BODY_SIZE_CHUNK);
         }
         else
+        {
             LS_DBG_H(pExtConn->getHttpSession()->getLogSession(),
                     "bad encoding value, `%.*s: %.*s`", nameLen, pName,
                     valLen, pValue);
+            // Only a proxied body is framed by this field.  Other backend
+            // protocols frame the body themselves, so the field is dropped.
+            if (status & HEC_RESP_PROXY)
+                return LS_FAIL;
+        }
         return 0;
     case HttpRespHeaders::H_SET_COOKIE:
         //pReq->getRespCacheCtrl().setHasCookie();
@@ -343,15 +591,43 @@ int HttpCgiTool::processHeaderLine2(HttpExtConnector *pExtConn,
 
     case HttpRespHeaders::H_PROXY_CONNECTION:
     case HttpRespHeaders::H_CONNECTION:
-        if (valLen >= 5 && strncasecmp(pValue, "close", 5) == 0)
+        if ((status & HEC_RESP_PROXY)
+            && processRespConnectionTokens(pExtConn, pValue, valLen)
+                                                            == LS_FAIL)
+            return LS_FAIL;
+        if (hasRespConnectionToken(pValue, valLen, "close", 5))
             status |= HEC_RESP_CONN_CLOSE;
         return 0;
     case HttpRespHeaders::H_CONTENT_LENGTH:
+        off_t lContentLen;
+        //RFC 9112 6.3: Transfer-Encoding overrides Content-Length.
+        if ((status & HEC_RESP_PROXY)
+            && pExtConn->getRespContentLen() == LSI_BODY_SIZE_CHUNK)
+            return 0;
+        if (parseRespContentLength(pValue, valLen, lContentLen) == LS_FAIL)
+            return LS_FAIL;
+        if ((status & HEC_RESP_PROXY) && pReq->noRespBody()
+            && pReq->getMethod() != HttpMethod::HTTP_HEAD
+            && pReq->getStatusCode() != SC_304)
+        {
+            if (lContentLen != 0)
+                return LS_FAIL;
+            if (pReq->getStatusCode() == SC_204)
+                return 0;
+        }
+        if (status & HEC_RESP_CONT_LEN)
+        {
+            if (lContentLen != pExtConn->getRespContentLen())
+            {
+                LS_WARN(pExtConn->getHttpSession()->getLogSession(),
+                        "Conflicting backend response Content-Length: %lld.",
+                        (long long)lContentLen);
+                return LS_FAIL;
+            }
+            return 0;
+        }
         if (pResp->getContentLen() == LSI_BODY_SIZE_UNKNOWN)
         {
-            off_t lContentLen;
-            if (parseRespContentLength(pValue, valLen, lContentLen) == LS_FAIL)
-                return LS_FAIL;
             if (lContentLen >= 0)
             {
                 if (lContentLen > HttpServerConfig::getInstance().getMaxDynRespLen())
@@ -416,6 +692,9 @@ int HttpCgiTool::processHeaderLine(HttpExtConnector *pExtConn,
     if (ret != LS_OK)
         return ret;
 
+    if ((pExtConn->getRespState() & HEC_RESP_PROXY)
+        && isProxyAuthenticationField(pName, nameLen))
+        return 0;
     ret = processHeaderLine2(pExtConn, index, pName, nameLen,
                              pValue, valLen);
     if (ret == 1)
@@ -446,47 +725,96 @@ int HttpCgiTool::parseRespHeader(HttpExtConnector *pExtConn,
         if (pLineEnd == NULL)
             break;
         pCur = pLineEnd + 1;
-        while ((pLineEnd > pLineBegin) && (*(pLineEnd - 1) == '\r'))
-            --pLineEnd;
+        if (status & HEC_RESP_PROXY)
+        {
+            if (pLineEnd > pLineBegin && pLineEnd[-1] == '\r')
+                --pLineEnd;
+            else
+                status |= HEC_RESP_CONN_CLOSE;
+            // Accept LF delimiters, but never hide an extra carriage return.
+            if (pLineEnd > pLineBegin && pLineEnd[-1] == '\r')
+                return LS_FAIL;
+        }
+        else
+        {
+            while ((pLineEnd > pLineBegin) && (*(pLineEnd - 1) == '\r'))
+                --pLineEnd;
+        }
         if (pLineEnd == pLineBegin)
         {
+            if ((status & HEC_RESP_PROXY) && !(status & HEC_RESP_NPH2))
+                return LS_FAIL;
+            if (status & HEC_RESP_INFORMATIONAL)
+            {
+                status &= ~(HEC_RESP_INFORMATIONAL | HEC_RESP_NPH2);
+                continue;
+            }
             //empty line detected
             status |= HttpReq::HEADER_OK;
             break;
         }
+        if ((status & HEC_RESP_PROXY)
+            && (*pLineBegin == ' ' || *pLineBegin == '\t'))
+            return LS_FAIL;
         pValue = pLineBegin;
-        while ((pLineEnd > pValue) && (isspace(pLineEnd[-1])))
+        while (pLineEnd > pValue && isHeaderOws(pLineEnd[-1]))
             --pLineEnd;
         if (pValue == pLineEnd)
             continue;
         int index;
-        if (pLineEnd - pValue >= 12
-            && (*(pValue + 4) == '/') && memcmp(pValue, "HTTP/1.", 7) == 0)
+        if (pLineEnd - pValue >= 5 && memcmp(pValue, "HTTP/", 5) == 0)
         {
+            if ((status & HEC_RESP_NPH2) || pLineEnd - pValue < 12
+                || memcmp(pValue, "HTTP/1.", 7) != 0
+                || (pValue[7] != '0' && pValue[7] != '1')
+                || pValue[8] != ' '
+                || (pLineEnd - pValue > 12
+                    && pValue[12] != ' ' && pValue[12] != '\t')
+                || !isRespHeaderValueValid(pValue + 12,
+                                            pLineEnd - pValue - 12))
+                return LS_FAIL;
+            if (pValue[7] == '0')
+                status |= HEC_RESP_HTTP_10 | HEC_RESP_CONN_CLOSE;
             pValue += 9;
             index = HttpStatusCode::getInstance().codeToIndex(pValue);
-            if (index != -1)
+            if (index == -1)
+                return LS_FAIL;
+            if ((status & HEC_RESP_PROXY) && index < SC_200)
             {
-                pExtConn->getHttpSession()->getReq()->updateNoRespBodyByStatus(index);
-                status |= HEC_RESP_NPH2;
-                if ((status & HEC_RESP_AUTHORIZER) && (index == SC_200))
-                    status |= HEC_RESP_AUTHORIZED;
-                if (index == SC_444)
-                {
-                    if (status & HEC_RESP_PROXY)
-                        return LS_FAIL;
-                    int optionLen = pLineEnd - pValue;
-                    pExtConn->getHttpSession()->process444(
-                        (optionLen > 4) ? pValue + 4 : "",
-                        (optionLen > 4) ? optionLen - 4 : 0);
-                    return -1;
-                }
+                if (index == SC_101)
+                    return LS_FAIL;
+                status |= HEC_RESP_INFORMATIONAL | HEC_RESP_NPH2;
+                continue;
+            }
+            pExtConn->getHttpSession()->getReq()->updateNoRespBodyByStatus(index);
+            status |= HEC_RESP_NPH2;
+            if ((status & HEC_RESP_AUTHORIZER) && (index == SC_200))
+                status |= HEC_RESP_AUTHORIZED;
+            if (index == SC_444)
+            {
+                if (status & HEC_RESP_PROXY)
+                    return LS_FAIL;
+                int optionLen = pLineEnd - pValue;
+                pExtConn->getHttpSession()->process444(
+                    (optionLen > 4) ? pValue + 4 : "",
+                    (optionLen > 4) ? optionLen - 4 : 0);
+                return -1;
             }
             continue;
         }
+        if ((status & HEC_RESP_PROXY) && !(status & HEC_RESP_NPH2))
+            return LS_FAIL;
         int ret = processHeaderLine(pExtConn, pValue,  pLineEnd);
         if (ret < 0)
             return ret;
+    }
+    if ((status & (HEC_RESP_PROXY | HttpReq::HEADER_OK))
+        == (HEC_RESP_PROXY | HttpReq::HEADER_OK))
+    {
+        HttpReq *pReq = pExtConn->getHttpSession()->getReq();
+        if (!pReq->noRespBody()
+            && pExtConn->getRespContentLen() == LSI_BODY_SIZE_UNKNOWN)
+            status |= HEC_RESP_CONN_CLOSE;
     }
     return pCur - pBuf;
 }

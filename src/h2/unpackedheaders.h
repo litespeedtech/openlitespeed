@@ -86,7 +86,9 @@ public:
     void endHeader();
 
     bool isComplete() const
-    {   return !m_host.ptr && m_host.len;   }
+    {
+        return m_methodLen && m_url.len && !m_host.ptr && m_host.len;
+    }
 
     const char *getMethod() const
     {   return m_buf->begin() + HEADER_BUF_PAD;   }
@@ -197,7 +199,10 @@ private:
 class UpkdHdrBuilder
 {
 public:
-    explicit UpkdHdrBuilder(UnpackedHeaders *hdr, bool qpack)
+    explicit UpkdHdrBuilder(UnpackedHeaders *hdr, bool qpack,
+                            size_t *cumulative_size = NULL,
+                            size_t max_cumulative_size = 0,
+                            bool trailer_section = false)
         : headers(hdr)
     {
         tmp_buf = fixed_buf;
@@ -205,6 +210,15 @@ public:
         tmp_used = 0;
         LS_ZERO_FILL(working, scheme);
         this->is_qpack = qpack;
+        // QPACK can decode the initial fields before the stream context is
+        // available. Keep that first budget locally until the set is claimed.
+        local_cumulative_size = 0;
+        this->cumulative_size = cumulative_size ? cumulative_size
+                                : (max_cumulative_size
+                                   ? &local_cumulative_size : NULL);
+        this->max_cumulative_size = max_cumulative_size;
+        this->trailer_section = trailer_section;
+        regular_header = trailer_section;
         first_cookie_idx = UINT16_MAX;
     }
 
@@ -231,7 +245,10 @@ public:
 
     lsxpack_header_t *prepareDecode(lsxpack_header_t *hdr,
                                     size_t mini_buf_size);
+    void discardDecodedHeader(lsxpack_header_t *hdr);
     lsxpack_header_t *getWorking()  {   return working; }
+    size_t getCumulativeSize() const
+    {   return cumulative_size ? *cumulative_size : 0;   }
 
     lsxpack_err_code process(lsxpack_header_t *hdr);
     lsxpack_err_code processHpack(lsxpack_header_t *hdr);
@@ -256,6 +273,10 @@ private:
     bool                regular_header;
     bool                scheme;
     bool                is_qpack;
+    bool                trailer_section;
+    size_t             *cumulative_size;
+    size_t              max_cumulative_size;
+    size_t              local_cumulative_size;
     char                fixed_buf[2048];
     LS_NO_COPY_ASSIGN(UpkdHdrBuilder);
 };

@@ -824,7 +824,11 @@ class CValidation
         if (isset($_SESSION[self::BLOCK_CMD_SESSION_KEY])) {
             $n = $_SESSION[self::BLOCK_CMD_SESSION_KEY] + 1;
             if ($n > 5) {
+                // End the session here: login.php only shows the notice and
+                // keeps valid sessions on ?failed=1 so a stray link cannot log out.
+                CAuthorizer::singleton()->clear();
                 header('location:/login.php?failed=1');
+                exit();
             }
             $_SESSION[self::BLOCK_CMD_SESSION_KEY] = $n;
         } else {

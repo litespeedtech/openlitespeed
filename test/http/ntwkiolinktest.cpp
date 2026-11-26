@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
+#include <string>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -276,6 +277,86 @@ TEST(NtwkIOLinkTest_proxyProtocolPartialHeaderStopsPolling)
     close(sockets[0]);
     MultiplexerFactory::setMultiplexer(pOld);
     MultiplexerFactory::recycle(pMultiplexer);
+}
+
+
+TEST(NtwkIOLinkTest_proxyProtocolConsumesExactHeader)
+{
+    const unsigned char input[] =
+    {
+        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d,
+        0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+        0x20, 0x00, 0x00, 0x04,
+        'T', 'L', 'V', '!',
+        'G', 'E', 'T', ' ', '/', ' ', 'H', 'T', 'T', 'P', '/', '1', '.', '1',
+        '\r', '\n'
+    };
+    const char expected[] = "GET / HTTP/1.1\r\n";
+    int sockets[2];
+    CHECK_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+    CHECK_EQUAL((ssize_t)sizeof(input),
+                write(sockets[0], input, sizeof(input)));
+
+    NtwkIOLink link;
+    link.setfd(sockets[1]);
+    CHECK_EQUAL(1, link.tryProtocolProxy());
+
+    char remaining[sizeof(expected) - 1];
+    CHECK_EQUAL((ssize_t)sizeof(remaining),
+                read(sockets[1], remaining, sizeof(remaining)));
+    CHECK_EQUAL(std::string(expected, sizeof(expected) - 1),
+                std::string(remaining, sizeof(remaining)));
+
+    close(sockets[0]);
+    close(sockets[1]);
+    link.setfd(-1);
+}
+
+
+TEST(NtwkIOLinkTest_parsePlaintextTlsRedirectRequest)
+{
+    NtwkIOLink link;
+    char request[] =
+        "GET /path?next=host:attacker.test HTTP/1.1\r\n"
+        "X-Test: host:ignored.test\r\n"
+        "Host: Example.test:8443\r\n"
+        "\r\n";
+    char *uri;
+    char *host;
+    int uriLen;
+    int hostLen;
+    CHECK_EQUAL(0, link.get_url_from_reqheader(
+                       request, sizeof(request) - 1, &uri, &uriLen,
+                       &host, &hostLen));
+    CHECK_EQUAL("/path?next=host:attacker.test",
+                std::string(uri, uriLen));
+    CHECK_EQUAL("Example.test:8443", std::string(host, hostLen));
+}
+
+
+TEST(NtwkIOLinkTest_rejectUnsafePlaintextTlsRedirectRequest)
+{
+    const char *invalid[] =
+    {
+        "GET / HTTP/1.1\r\nX-Test: Host: attacker.test\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: good.test\\@attacker.test\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: one.test\r\nHost: two.test\r\n\r\n",
+        "get / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        "GET / HTTP/1.1\nHost: example.test\n\n"
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    {
+        NtwkIOLink link;
+        char request[256];
+        int len = strlen(invalid[i]);
+        memcpy(request, invalid[i], len + 1);
+        char *uri;
+        char *host;
+        int uriLen;
+        int hostLen;
+        CHECK(link.get_url_from_reqheader(request, len, &uri, &uriLen,
+                                          &host, &hostLen) != 0);
+    }
 }
 
 #endif

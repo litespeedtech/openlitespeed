@@ -50,6 +50,7 @@ enum h2flag
     H2_CONN_FLAG_AUTO_RECYCLE   = (1<<12),
     H2_CONN_FLAG_PENDING_STREAM = (1<<13),
     H2_CONN_FLAG_DROP           = (1<<14),
+    H2_CONN_FLAG_TRAILER_HEADERS = (1<<15),
 };
 
 inline enum h2flag operator|(enum h2flag a, enum h2flag b)
@@ -71,6 +72,9 @@ class UnpackedHeaders;
 class H2ConnBase: public BufferedOS
 {
 public:
+    // Allow a full page's concurrent requests to be cancelled before cleanup.
+    enum { MAX_PEER_RESET_STREAMS = 100 };
+
     H2ConnBase();
     virtual ~H2ConnBase();
     int onReadEx2();
@@ -96,6 +100,14 @@ public:
                 wanted = 4096;
         return wanted;
     }
+
+#ifdef RUN_TEST
+    int testTryReadFrameHeader(int stalePadding)
+    {
+        m_padLen = stalePadding;
+        return tryReadFrameHeader();
+    }
+#endif
 
     virtual LogSession* getLogSession() const = 0;
     virtual void suspendRead() = 0;
@@ -178,8 +190,12 @@ public:
     int guaranteeOutput(const char *data, int size)
     {
         int ret = appendOutput(data, size);
-        if (ret > 0)
-            wantFlush();
+        if (ret != size)
+        {
+            drop("H2 frame output failed");
+            return LS_FAIL;
+        }
+        wantFlush();
         return ret;
     }
 
@@ -239,6 +255,20 @@ public:
 
     void incShutdownStream()    {   ++m_uiShutdownStreams;  }
     void decShutdownStream()    {   --m_uiShutdownStreams;  }
+    void incPeerResetStream()   {   ++m_uiPeerResetStreams; }
+    void decPeerResetStream()
+    {
+        assert(m_uiPeerResetStreams > 0);
+        --m_uiPeerResetStreams;
+    }
+    int getActiveStreamCount() const
+    {
+        int count = (int)m_mapStream.size() - (int)m_uiShutdownStreams
+                    - (int)m_uiPeerResetStreams;
+        assert(count >= 0);
+        return count;
+    }
+    void untrackPeerResetStream(H2StreamBase *stream);
     int resetStream(uint32_t id, H2StreamBase *pStream, H2ErrorCode code);
     int getWeightedPriority(H2StreamBase* s);
 
@@ -262,6 +292,7 @@ protected:
     int checkReqline(char *pName, int ilength, uint8_t &flags);
 
     int processDataFrame(H2FrameHeader *pHeader);
+    int validateDataFrameHeader(H2FrameHeader *pHeader);
     int processDataFrameDirectBuffer(H2FrameHeader *pHeader);
     int processDataFramePadding(H2FrameHeader *pHeader);
     int processDataFrameSkipRemain(H2FrameHeader *pHeader);
@@ -269,7 +300,7 @@ protected:
     int parseHeaders(char *pHeader, int ilength, int &NVPairCnt);
 
     int processPriorityFrame(H2FrameHeader *pHeader);
-    int processSettingFrame(H2FrameHeader *pHeader);
+    int processSettingFrame(H2FrameHeader *pHeader, bool sendAck = true);
     int processHeadersFrame(H2FrameHeader *pHeader);
     int processHeaderFrame(H2FrameHeader *pHeader);
     int processPingFrame(H2FrameHeader *pHeader);
@@ -293,8 +324,11 @@ protected:
                          uint32_t uiStreamId);
 
     int sendSettingsFrame();
+    int appendHpackTableSizeUpdate(unsigned char *buf,
+                                   unsigned char *bufEnd);
 
     void skipRemainData();
+    void discardStreamInput(H2StreamBase *stream);
 
     int timerRoutine();
     void updateWindow();
@@ -303,6 +337,7 @@ protected:
     int verifyClientPreface();
     int parseFrame();
     int processInput();
+    int checkControlFrameRate();
     int encodeReqHeaders(unsigned char *buf, unsigned char *buf_end,
                          const UnpackedHeaders *hdrs);
     int processQueue();
@@ -337,8 +372,11 @@ protected:
     int32_t         m_iServerMaxStreams;
     int32_t         m_iStreamOutInitWindowSize;
     int32_t         m_iPeerMaxFrameSize;
+    uint32_t        m_hpackEncMinCapacity;
+    uint32_t        m_hpackEncCapacity;
 
     uint32_t        m_uiLastStreamId;
+    uint32_t        m_uiHeaderStreamId;
     uint32_t        m_uiStreams;
     uint32_t        m_uiRstStreams;
     H2StreamBase *  m_current;
@@ -346,6 +384,7 @@ protected:
     Priority_st     m_priority;
 
     uint32_t        m_uiShutdownStreams;
+    uint32_t        m_uiPeerResetStreams;
     uint32_t        m_uiGoAwayId;
     uint32_t        m_tmLastFrameIn;
     uint32_t        m_tmLastTimer;
@@ -356,9 +395,10 @@ protected:
     enum h2flag     m_h2flag;
     uint16_t        m_pendingOutSize;
     uint16_t        m_pendingUsed;
-    short           m_iControlFrames;
+    uint32_t        m_iControlFrames;
     char            m_inputState;
     uint8_t         m_padLen;
+    uint8_t         m_headerFlags;
     H2FrameHeader   m_curH2Header;
 
 

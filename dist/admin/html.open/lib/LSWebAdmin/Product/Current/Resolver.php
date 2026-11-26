@@ -8,6 +8,7 @@ class Resolver
     private static $segment = 'Ows';
     private static $resolvableClasses = array(
         'ConfigData' => true,
+        'ConfigPathResolver' => true,
         'ConfValidation' => true,
         'DAttr' => true,
         'DPageDef' => true,

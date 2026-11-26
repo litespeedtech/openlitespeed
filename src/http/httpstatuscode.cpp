@@ -231,11 +231,13 @@ StatusCode::~StatusCode()
 int HttpStatusCode::codeToIndex(const char *code)
 {
     char ch = *code++;
-    if ((ch < '0') || (ch > '5'))
+    if ((ch < '1') || (ch > '5'))
         return LS_FAIL;
     int offset = ch - '0';
     int index;
     ch = *code++;
+    if ((ch < '0') || (ch > '9'))
+        return LS_FAIL;
     index = 10 * (ch - '0');
     ch = *code;
     if ((ch < '0') || (ch > '9'))
@@ -246,4 +248,3 @@ int HttpStatusCode::codeToIndex(const char *code)
     else
         return LS_FAIL;
 }
-

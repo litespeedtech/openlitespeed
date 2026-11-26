@@ -628,7 +628,7 @@ buildConfigFiles()
 #        sed -e "s/%PHP_BEGIN%/<!--/" -e "s/%PHP_END%/-->/" -e "s/%PHP_SUFFIX%/php/" -e "s/%PHP_PORT%/5201/" "$LSINSTALL_DIR/conf/httpd_config.conf.tmp" > "$LSINSTALL_DIR/conf/httpd_config.conf"
 #    fi
 
-    sed -e "s/%USER%/$WS_USER/" -e "s/%GROUP%/$WS_GROUP/" -e "s#%DEFAULT_TMP_DIR%#$DEFAULT_TMP_DIR#"  -e "s/%ADMIN_EMAIL%/$ADMIN_EMAIL/" -e "s/%HTTP_PORT%/$HTTP_PORT/" -e "s/%RUBY_BIN%/$RUBY_PATH/"  "$LSINSTALL_DIR/conf/httpd_config.conf.in" > "$LSINSTALL_DIR/conf/httpd_config.conf"
+    sed -e "s/%USER%/$WS_USER/" -e "s/%GROUP%/$WS_GROUP/" -e "s#%DEFAULT_TMP_DIR%#$DEFAULT_TMP_DIR#" -e "s#%SERVER_ROOT%#$LSWS_HOME#" -e "s/%ADMIN_EMAIL%/$ADMIN_EMAIL/" -e "s/%HTTP_PORT%/$HTTP_PORT/" -e "s/%RUBY_BIN%/$RUBY_PATH/"  "$LSINSTALL_DIR/conf/httpd_config.conf.in" > "$LSINSTALL_DIR/conf/httpd_config.conf"
 
 }
 
@@ -889,6 +889,16 @@ create_lsadm_solaris()
 }
 
 
+cleanupStaleExtappSockets()
+{
+    for socket_dir in "$DEFAULT_TMP_DIR" "$LSWS_HOME/extapp-sock"; do
+        [ -d "$socket_dir" ] || continue
+        find "$socket_dir" -type s -atime +1 -delete 2>/dev/null ||
+            find "$socket_dir" -type s -atime +1 -exec rm -f {} + 2>/dev/null
+    done
+}
+
+
 installation_lscpd()
 {   
     umask 022
@@ -918,10 +928,7 @@ installation_lscpd()
     util_mkdir "$CONF_OWN" $SDIR_MOD   phpbuild
     util_mkdir "$DIR_OWN" $SDIR_MOD tmp tmp/ocspcache autoupdate cyberpanel
     
-    find "$DEFAULT_TMP_DIR" -type s -atime +1 -delete 2>/dev/null
-    if [ $? -ne 0 ]; then
-        find "$DEFAULT_TMP_DIR" -type s -atime +1 2>/dev/null | xargs rm -f
-    fi 
+    cleanupStaleExtappSockets
 
     util_cpfile "$CONF_OWN" $CONF_MOD conf/mime.properties
     util_cpdir "$CONF_OWN" $DOC_MOD share/autoindex
@@ -997,10 +1004,7 @@ installation()
         find "$LSWS_HOME/admin/tmp" -type s -atime +1 2>/dev/null | xargs rm -f
     fi 
 
-    find "$DEFAULT_TMP_DIR" -type s -atime +1 -delete 2>/dev/null
-    if [ $? -ne 0 ]; then
-        find "$DEFAULT_TMP_DIR" -type s -atime +1 2>/dev/null | xargs rm -f
-    fi 
+    cleanupStaleExtappSockets
 
     WHM_CGIDIR="/usr/local/cpanel/whostmgr/docroot/cgi"
     if [ -d "$WHM_CGIDIR" ] && [ $INST_USER = "root" ]  ; then

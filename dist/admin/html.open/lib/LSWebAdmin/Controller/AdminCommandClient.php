@@ -4,6 +4,7 @@ namespace LSWebAdmin\Controller;
 
 use LSWebAdmin\Auth\CAuthorizer;
 use LSWebAdmin\I18n\DMsg;
+use LSWebAdmin\Product\Current\Product;
 
 class AdminCommandClient
 {
@@ -119,13 +120,20 @@ class AdminCommandClient
 
     private function getAdminSocketEnv($cmd)
     {
-        if (!isset($_SERVER['LSWS_ADMIN_SOCK']) || $_SERVER['LSWS_ADMIN_SOCK'] === '') {
-            $this->setLastError($this->buildSocketErrorMessage('LSWS_ADMIN_SOCK is not set.'));
-            error_log('LSWS_ADMIN_SOCK is not set. Please check lsws/admin/tmp/ directory and empty all files there, then restart.');
+        $envName = $this->getAdminSocketEnvName();
+        if (!isset($_SERVER[$envName]) || $_SERVER[$envName] === '') {
+            $this->setLastError($this->buildSocketErrorMessage($envName . ' is not set.'));
+            error_log($envName . ' is not set. Please check the admin/tmp/ directory under the server root and empty all files there, then restart.');
             return false;
         }
 
-        return $_SERVER['LSWS_ADMIN_SOCK'];
+        return $_SERVER[$envName];
+    }
+
+    private function getAdminSocketEnvName()
+    {
+        // Static: building the product instance can probe release metadata over the network.
+        return Product::getAdminSocketEnvName();
     }
 
     private function connectSocket($cmd, $adminSock)
@@ -159,8 +167,9 @@ class AdminCommandClient
     {
         $addr = explode(":", $adminSock, 2);
         if (count($addr) != 2 || $addr[0] === '' || !ctype_digit($addr[1])) {
-            $this->setLastError($this->buildSocketErrorMessage('Invalid LSWS_ADMIN_SOCK format.'));
-            error_log('Invalid LSWS_ADMIN_SOCK format for AF_INET socket: ' . $adminSock);
+            $envName = $this->getAdminSocketEnvName();
+            $this->setLastError($this->buildSocketErrorMessage('Invalid ' . $envName . ' format.'));
+            error_log('Invalid ' . $envName . ' format for AF_INET socket: ' . $adminSock);
             return false;
         }
 

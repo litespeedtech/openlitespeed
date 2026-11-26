@@ -126,6 +126,11 @@ ExtConn *ExtWorker::getConn()
 //    LS_DBG_M( "[%s] %d connections in connection pool!",
 //                m_pConfig->getURL(), getConnPool().getFreeConns());
 
+    // appBindSocket: don't connect before the app has bound its listening socket;
+    // keep the request queued (the caller queues on a NULL connection) until the
+    // socket is ready, at which point readyToConnect() finalizes the pid file.
+    if (!readyToConnect())
+        return NULL;
     m_lIdleTime = 0;
     ExtConn *pConn = (ExtConn *) getConnPool().getFreeConn();
     if (pConn)
@@ -344,6 +349,22 @@ int ExtWorker::connectionError(ExtConn *pConn, int errCode)
             pReq->suspend();
             m_reqQueue.push_front(pReq);
         }
+        return 1;
+    }
+    // appBindSocket: the app creates its own listening socket after it is
+    // spawned, so the first connects fail with ENOENT/ECONNREFUSED until it is
+    // up. While it is still starting, keep the request queued and let onTimer()
+    // retry instead of restarting (which would kill the app that is coming up).
+    if (((errCode == ECONNREFUSED) || (errCode == ENOENT))
+        && m_pConfig->getAppBindSocket() && stillStartingApp())
+    {
+        if (pReq)
+        {
+            pReq->suspend();
+            m_reqQueue.push_front(pReq);
+        }
+        LS_DBG_L("[%s] application is still starting, wait for it to bind the "
+                 "socket and retry.", m_pConfig->getURL());
         return 1;
     }
     if (!pConn->getReqProcessed())

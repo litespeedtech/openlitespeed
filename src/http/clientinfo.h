@@ -208,7 +208,7 @@ public:
     int getAccess() const               {   return m_iAccess;           }
 
     int checkAccess();
-    int checkStreamLimit();
+    int checkStreamLimit(int pendingStreams = 0);
 
     ThrottleControl &getThrottleCtrl()  {   return m_ctlThrottle;       }
 

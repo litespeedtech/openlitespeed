@@ -450,7 +450,7 @@ static char *read_big_proc_file(const char *filename)
         }
     }
     fcntl(s_proc_fd, F_SETFD, FD_CLOEXEC);
-    int fd = openat(s_proc_fd, filename, O_RDONLY);
+    int fd = openat(s_proc_fd, filename, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         int err = errno;
@@ -1311,7 +1311,7 @@ static int try_delete_persist_fn()
     DEBUG_MESSAGE("try_delete_persist: %s\n", persist_name);
     if (s_persist_fd == -1)
     {
-        s_persist_fd = open(persist_name, O_RDONLY);
+        s_persist_fd = open(persist_name, O_RDONLY | O_NONBLOCK);
         if (s_persist_fd == -1) 
         {
             DEBUG_MESSAGE("Error operning to delete persist file: %s\n", strerror(errno));
@@ -1593,6 +1593,8 @@ static int report_pid_to_parent(lscgid_t *pCGI, uint32_t pid)
         pCGI->m_argv[0] = pCGI->m_pCGIDir;
     }
 
+    /* CGI stdout is the response stream: no pid. */
+    if (pCGI->m_data.m_type != LSCGID_TYPE_CGI)
     {
         uint32_t pid = (uint32_t)getpid();
         if (write(STDOUT_FILENO, &pid, 4) < 0)
@@ -1681,19 +1683,11 @@ int is_persisted_fn(int uid, int must_persist, int *persisted)
 static int setUIDs(uid_t uid, gid_t gid, char *pChroot)
 {
     int rv;
-    struct passwd pwd, *pw;
-    char buffer[1024];
     //if ( !uid || !gid )  //do not allow root
     //{
     //    return -1;
     //}
 
-    if (getpwuid_r(uid, &pwd, buffer, sizeof(buffer), &pw) == -1)
-    {
-        int err = errno;
-        ls_stderr("Namespace error lscgid: getpwuid(%d): %s\n", uid, strerror(err));
-        return nsopts_rc_from_errno(err);
-    }
     DEBUG_MESSAGE("Set gid for %d\n", gid);
     rv = setgid(gid);
     if (rv == -1)
@@ -1702,28 +1696,11 @@ static int setUIDs(uid_t uid, gid_t gid, char *pChroot)
         ls_stderr("Namespace error lscgid: setgid(%d): %s\n", gid, strerror(err));
         return nsopts_rc_from_errno(err);
     }
-    if (pw && (pw->pw_gid == gid))
+    if (rootcheck_set_account_groups(uid, gid) == -1)
     {
-        DEBUG_MESSAGE("initgroups, name: %s\n", pw->pw_name);
-        rv = initgroups(pw->pw_name, gid);
-        if (rv == -1)
-        {
-            int err = errno;
-            ls_stderr("Namespace error lscgid: initgroups(): %s\n",
-                      strerror(err));
-            return nsopts_rc_from_errno(err);
-        }
-    }
-    else
-    {
-        rv = setgroups(1, &gid);
-        if (rv == -1)
-        {
-            int err = errno;
-            ls_stderr("Namespace error lscgid: setgroups(): %s\n",
-                      strerror(err));
-            return nsopts_rc_from_errno(err);
-        }
+        int err = errno;
+        ls_stderr("Namespace error lscgid: setgroups(): %s\n", strerror(err));
+        return nsopts_rc_from_errno(err);
     }
     DEBUG_MESSAGE("chroot: %s\n", pChroot);
     if (pChroot)
@@ -1995,7 +1972,7 @@ static int persist_use_child(lscgid_t *pCGI)
 
     char ns_filename[PERSIST_FILE_SIZE];
     get_ns_filename(pCGI->m_data.m_uid, ns_filename, sizeof(ns_filename));
-    fd = open(ns_filename, O_RDONLY);
+    fd = open(ns_filename, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         rc = -1;
@@ -2481,7 +2458,7 @@ static char *read_mountinfo_of_pid(pid_t pid)
      * change the prefix by opening manually.  */
     char full[128];
     snprintf(full, sizeof(full), "/proc/%d/mountinfo", (int)pid);
-    int fd = open(full, O_RDONLY);
+    int fd = open(full, O_RDONLY | O_NONBLOCK);
     if (fd < 0)
         return NULL;
     size_t cap = 8192, len = 0;
@@ -2834,7 +2811,7 @@ static void run_helper_for_ns(const char *ns_mnt_path)
         _exit(1);
     }
 
-    ns_fd = open(ns_mnt_path, O_RDONLY);
+    ns_fd = open(ns_mnt_path, O_RDONLY | O_NONBLOCK);
     if (ns_fd == -1)
     {
         DEBUG_MESSAGE("helper: open(%s) failed: %s\n", ns_mnt_path,

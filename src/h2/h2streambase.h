@@ -110,6 +110,16 @@ public:
     uint32_t getWindowToUpdate() const  {   return m_iWindowToUpdate;   }
     void windowUpdate();
 
+    bool markPeerResetCounted()
+    {
+        if (m_peerResetCounted)
+            return false;
+        m_peerResetCounted = true;
+        return true;
+    }
+    bool isPeerResetCounted() const     {   return m_peerResetCounted;  }
+    void clearPeerResetCounted()        {   m_peerResetCounted = false; }
+
 
 private:
     bool operator==(const H2StreamBase &other) const;
@@ -131,6 +141,8 @@ protected:
     uint32_t        m_iWindowToUpdate;
     int32_t         m_iWindowOut;
     int32_t         m_iWindowIn;
+    /* Mutually exclusive with the connection's shutdown-stream count. */
+    bool            m_peerResetCounted;
 
     LS_NO_COPY_ASSIGN(H2StreamBase);
 };

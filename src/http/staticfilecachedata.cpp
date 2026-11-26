@@ -101,7 +101,7 @@ void FileCacheDataEx::setMaxMMapCacheSize(size_t max)
 
 static int openFile(const char *pPath, int &fd)
 {
-    fd = ls_fio_open(pPath, O_RDONLY, 0);
+    fd = ls_fio_open(pPath, O_RDONLY | O_NONBLOCK, 0);
     if (fd == -1)
     {
         int err = errno;
@@ -838,37 +838,42 @@ int StaticFileCacheData::buildCompressedPaths()
         return LS_FAIL;
     }
     char *pZstd = m_zstdPath.buf();
-    pZstd[n + 3] = 'q'; // .lsq
+    pZstd[n + 2] = 'z'; // .lzs
+    pZstd[n + 3] = 's';
     m_zstdPath.setLen(n);
 
     return 0;
 }
 
 
-int StaticFileCacheData::setReadiedCompressData(char compressMode)
+int StaticFileCacheData::setReadiedCompressData(char compressMode,
+                                                FileCacheDataEx **ppData)
 {
+    FileCacheDataEx *pData;
+    const char *pPath;
     if ((compressMode & SFCD_MODE_ZSTD) && (m_pZstd))
     {
-        if ((m_pZstd->isCached() ||
-            (m_pZstd->getfd() != -1)))
-            return 0;
-        return m_pZstd->readyData(m_zstdPath.c_str());
+        pData = m_pZstd;
+        pPath = m_zstdPath.c_str();
     }
-    if ((compressMode & SFCD_MODE_BROTLI) && (m_pBrotli))
+    else if ((compressMode & SFCD_MODE_BROTLI) && (m_pBrotli))
     {
-        if ((m_pBrotli->isCached() ||
-            (m_pBrotli->getfd() != -1)))
-            return 0;
-        return m_pBrotli->readyData(m_bredPath.c_str());
+        pData = m_pBrotli;
+        pPath = m_bredPath.c_str();
     }
-    if (m_pGzip)
+    else if ((compressMode & SFCD_MODE_GZIP) && (m_pGzip))
     {
-        if ((m_pGzip->isCached() ||
-             (m_pGzip->getfd() != -1)))
-            return 0;
-        return m_pGzip->readyData(m_gzippedPath.c_str());
+        pData = m_pGzip;
+        pPath = m_gzippedPath.c_str();
     }
-    return LS_FAIL;
+    else
+        return LS_FAIL;
+    if ((!pData->isCached() && (pData->getfd() == -1))
+        && (pData->readyData(pPath) != 0))
+        return LS_FAIL;
+    if (ppData)
+        *ppData = pData;
+    return 0;
 }
 
 
@@ -898,7 +903,8 @@ int StaticFileCacheData::compressHelper(AutoStr2 &path, FileCacheDataEx *&pData,
 }
 
 
-int StaticFileCacheData::readyCompressed(char compressMode)
+int StaticFileCacheData::readyCompressed(char compressMode,
+                                         FileCacheDataEx **ppData)
 {
     LS_DBG_H("readyCompressed() compressMode %d", compressMode);
 
@@ -906,14 +912,30 @@ int StaticFileCacheData::readyCompressed(char compressMode)
     if (tm == getLastMod())
         return LS_FAIL;
 
-    if (tm == m_tmLastCheck)
-        return setReadiedCompressData(compressMode);
+    //Each compressed file is checked at most once per second. Within the
+    //second, the best encoding not already found unusable decides: if it
+    //was checked and is ready it is reused, otherwise it gets checked.
+    if (tm != m_tmLastCheck)
+    {
+        m_tmLastCheck = tm;
+        m_iModesChecked = 0;
+        m_iModesReady = 0;
+    }
+    else
+    {
+        compressMode &= ~(m_iModesChecked & ~m_iModesReady);
+        char best = (compressMode & SFCD_MODE_ZSTD) ? SFCD_MODE_ZSTD
+                    : (compressMode & SFCD_MODE_BROTLI) ? SFCD_MODE_BROTLI
+                    : (compressMode & SFCD_MODE_GZIP);
+        if (!best || (m_iModesReady & best))
+            return setReadiedCompressData(best, ppData);
+    }
 
     int statZstd = -1, statBr = -1, retGz = -1, statGz = -1;
     struct stat stGzip;
     struct stat stBr;
     struct stat stZstd;
-    m_tmLastCheck = tm;
+    char requested = compressMode;
     // All 3 paths matter, but bredPath (and now zstdPath) are set last.
     if (!m_bredPath.c_str() || !*m_bredPath.c_str())
     {
@@ -932,9 +954,12 @@ int StaticFileCacheData::readyCompressed(char compressMode)
 
     if ((compressMode & SFCD_MODE_BROTLI) && s_iBrCompressLevel == 0)
         compressMode &= ~SFCD_MODE_BROTLI;
+    //disabled encodings need no check
+    m_iModesChecked |= requested & ~compressMode;
 
     if (compressMode & SFCD_MODE_ZSTD) // zstd active AND not valid
     {
+        m_iModesChecked |= SFCD_MODE_ZSTD;
         statZstd = ls_fio_stat(m_zstdPath.c_str(), &stZstd);
         LS_DBG_H("readyCompressed() path %s statZstd %d",
                 m_zstdPath.c_str(), statZstd);
@@ -948,15 +973,17 @@ int StaticFileCacheData::readyCompressed(char compressMode)
                          m_zstdPath.c_str());
                 compressMode &= ~SFCD_MODE_ZSTD;
             }
-            else
-                compressMode &= ~(SFCD_MODE_BROTLI | SFCD_MODE_GZIP);
         }
-        else
+        if (compressMode & SFCD_MODE_ZSTD)
+        {
+            m_iModesReady |= SFCD_MODE_ZSTD;
             compressMode &= ~(SFCD_MODE_BROTLI | SFCD_MODE_GZIP);
+        }
     }
 
     if (compressMode & SFCD_MODE_BROTLI) // brotli active AND not valid
     {
+        m_iModesChecked |= SFCD_MODE_BROTLI;
         statBr = ls_fio_stat(m_bredPath.c_str(), &stBr);
         LS_DBG_H("readyCompressed() path %s statBr %d",
                 m_bredPath.c_str(), statBr);
@@ -970,15 +997,17 @@ int StaticFileCacheData::readyCompressed(char compressMode)
                          m_bredPath.c_str());
                 compressMode &= ~SFCD_MODE_BROTLI;
             }
-            else
-                compressMode &= ~SFCD_MODE_GZIP;
         }
-        else
+        if (compressMode & SFCD_MODE_BROTLI)
+        {
+            m_iModesReady |= SFCD_MODE_BROTLI;
             compressMode &= ~SFCD_MODE_GZIP;
+        }
     }
 
     if (compressMode & SFCD_MODE_GZIP)
     {
+        m_iModesChecked |= SFCD_MODE_GZIP;
         statGz = ls_fio_stat(m_gzippedPath.c_str(), &stGzip);
         retGz = ((statGz == -1)
                 || (stGzip.st_mtime != getLastMod()));
@@ -991,6 +1020,7 @@ int StaticFileCacheData::readyCompressed(char compressMode)
                     m_gzippedPath.c_str());
             return LS_FAIL;
         }
+        m_iModesReady |= SFCD_MODE_GZIP;
     }
 
     if ((compressMode & SFCD_MODE_ZSTD)
@@ -1002,7 +1032,7 @@ int StaticFileCacheData::readyCompressed(char compressMode)
     else if ((compressMode & SFCD_MODE_GZIP)
         && (statGz != -1) && ((!m_pGzip) || (m_pGzip->isDirty(stGzip))))
         buildCompressedCache(m_pGzip, stGzip);
-    return setReadiedCompressData(compressMode);
+    return setReadiedCompressData(compressMode, ppData);
 }
 
 

@@ -24,6 +24,7 @@
 #include <lsr/ls_confparser.h>
 #include <lsr/ls_loopbuf.h>
 #include <lsr/ls_strtool.h>
+#include <util/ni_fio.h>
 
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -831,7 +832,7 @@ LsLuaFuncMap::LsLuaFuncMap(const lsi_session_t *session, lua_State *L,
     m_iStatus = 0;
 
     top = LsLuaApi::gettop(L);
-    if ((loadData.fp = fopen(m_pScriptName, "r")) == NULL)
+    if ((loadData.fp = nio_fopen_for_read(m_pScriptName)) == NULL)
     {
         m_iStatus = -1;
         memset(&m_stat, 0, sizeof(m_stat));

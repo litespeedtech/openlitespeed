@@ -64,6 +64,8 @@ TEST(HttpRequestLineTest_test)
     //CHECK( 0 == reqline.setMethod( s_psMethod[0] ) );
     for (i = 1; i < 10; i++)
         CHECK(0 == HttpMethod::parse(s_psMethodBad[i]));
+    CHECK(0 == HttpMethod::parse("get "));
+    CHECK(0 == HttpMethod::parse("GeT "));
 //    const char * pV1 = "HTTP/1.1";
 //    const char * pV2 = "HTTP/1.0";
 //    const char * pV3 = "HTTP/11.20";

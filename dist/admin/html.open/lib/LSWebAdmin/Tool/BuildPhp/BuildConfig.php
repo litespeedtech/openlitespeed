@@ -23,14 +23,14 @@ class BuildConfig
         switch ($field) {
             case self::PHP_VERSION:
                 return [
-                    '8.5.7',
-                    '8.4.22',
-                    '8.3.31',
-                    '8.2.31',
-                    '8.1.33',
+                    '8.5.12',
+                    '8.4.27',
+                    '8.3.36',
+                    '8.2.35',
+                    '8.1.34',
                     '8.0.30',
                     '7.4.33',
-                    '7.3.31',
+                    '7.3.33',
                     '7.2.34',
                     '7.1.33',
                     '7.0.33',
@@ -38,7 +38,7 @@ class BuildConfig
                 ];
 
             case self::LSAPI_VERSION:
-                return '8.2';
+                return '8.4';
 
             case self::SUHOSIN_VERSION:
                 return '0.9.38';

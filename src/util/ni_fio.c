@@ -19,6 +19,7 @@
 #include <util/ni_fio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -146,3 +147,18 @@ int nio_stat(const char *pathname, struct stat *st)
 }
 
 
+
+FILE *nio_fopen_for_read(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd == -1)
+        return NULL;
+    FILE *fp = fdopen(fd, "r");
+    if (fp == NULL)
+    {
+        int save_errno = errno;
+        close(fd);
+        errno = save_errno;
+    }
+    return fp;
+}

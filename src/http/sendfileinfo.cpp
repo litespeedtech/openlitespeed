@@ -102,15 +102,11 @@ int SendFileInfo::readyCacheData(char compress)
 
     if ((compress) && (m_pFileData->getMimeType()->getExpires()->compressible()))
     {
-        ret = m_pFileData->readyCompressed(compress);
-        if (ret == 0)
+        FileCacheDataEx *pData = NULL;
+        ret = m_pFileData->readyCompressed(compress, &pData);
+        if (ret == 0 && pData)
         {
-            if ((compress & SFCD_MODE_ZSTD) && (m_pFileData->getZstd() != NULL))
-                setECache(m_pFileData->getZstd());
-            else if ((compress & SFCD_MODE_BROTLI) && (m_pFileData->getBrotli() != NULL))
-                setECache(m_pFileData->getBrotli());
-            else
-                setECache(m_pFileData->getGzip());
+            setECache(pData);
             return 0;
         }
     }
@@ -118,8 +114,7 @@ int SendFileInfo::readyCacheData(char compress)
     const char *pFileName = m_pFileData->getRealPath()->c_str();
     assert(pFileName && *pFileName);
     ret = 0;
-    if ((!m_pFileData->getFileData()->isCached() &&
-        (m_pFileData->getFileData()->getfd() == -1)))
+    if (!m_pFileData->getFileData()->isCached())
         ret = m_pFileData->getFileData()->readyData(pFileName);
     if (ret == 0)
         setECache(m_pFileData->getFileData());

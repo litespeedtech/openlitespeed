@@ -28,6 +28,7 @@
 #include <main/mainserverconfig.h>
 #include <http/httpserverconfig.h>
 #include <util/xmlnode.h>
+#include <util/ni_fio.h>
 #include <ls.h>
 #include <lsr/ls_confparser.h>
 #include <dlfcn.h>
@@ -277,7 +278,7 @@ static void checkModuleDef(lsi_module_t *pModule)
     }
 
 
-    FILE *fp = fopen(defPath, "rb");
+    FILE *fp = nio_fopen_for_read(defPath);
     if (fp)
     {
         char sLine[256] = {0};

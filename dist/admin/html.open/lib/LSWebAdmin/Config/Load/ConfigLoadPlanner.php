@@ -59,7 +59,7 @@ class ConfigLoadPlanner
             // Detached vhost config file: realms are flattened to top-level `realm`.
             $realm = $currentData->GetChildNodeById('realm', $request->GetFirstRef());
         } else {
-            // Embedded DirectAdmin vhost: the node lives inside the server config
+            // Embedded vhost: the node lives inside the server config
             // tree, so realms keep their nested `security:realmList:realm` shape.
             $realm = self::resolveEmbeddedRealmNode($request, $serverData);
         }

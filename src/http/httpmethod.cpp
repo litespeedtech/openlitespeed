@@ -204,7 +204,7 @@ http_method_t HttpMethod::parse2(const char *pMethod)
         return 0;
     }
     if (method
-        && (strncasecmp(s_psMethod[method], pMethod, s_iMethodLen[method]) == 0))
+        && memcmp(s_psMethod[method], pMethod, s_iMethodLen[method]) == 0)
         return method;
     return 0;
 }
@@ -221,6 +221,3 @@ http_method_t HttpMethod::parse(const char *pMethod)
     }
     return method;
 }
-
-
-

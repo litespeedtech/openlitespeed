@@ -26,6 +26,7 @@
 #include <util/ienv.h>
 #include <util/iovec.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -174,6 +175,11 @@ int LsapiReq::buildReq(HttpSession *pSession, int *totalLen)
 
 
     HttpReq *pReq = pSession->getReq();
+    if (pReq->getContentLength() < 0)
+    {
+        errno = EINVAL;
+        return LS_FAIL;
+    }
     lsapi_req_header *pHeader = (lsapi_req_header *)m_bufReq.begin();
     m_bufReq.resize(sizeof(lsapi_req_header));
 

@@ -32,6 +32,11 @@ abstract class ProductBase
 
     abstract public function getProductName();
 
+    public static function getAdminSocketEnvName()
+    {
+        trigger_error('Product must define its admin socket env var', E_USER_ERROR);
+    }
+
     public function getWebAdminConsoleName()
     {
         return $this->getProductName() . ' WebAdmin Console';
@@ -59,17 +64,30 @@ abstract class ProductBase
         return $this->new_version;
     }
 
+    abstract protected function getReleaseEnvName();
+
     protected function detectCurrentVersion()
     {
-        $matches = [];
-        $str = isset($_SERVER['LSWS_EDITION']) ? $_SERVER['LSWS_EDITION'] : '';
-        if (preg_match('/(\d.*)$/i', $str, $matches)) {
-            return trim($matches[1]);
+        $envName = $this->getReleaseEnvName();
+        $str = isset($_SERVER[$envName]) ? (string) $_SERVER[$envName] : '';
+        $version = $this->parseReleaseEnvVersion($str);
+        if ($version !== '') {
+            return $version;
         }
 
         $versionfile = $this->getServerRootPath('VERSION');
         if ($versionfile !== '' && is_file($versionfile)) {
             return trim((string) file_get_contents($versionfile));
+        }
+
+        return '';
+    }
+
+    protected function parseReleaseEnvVersion($release)
+    {
+        $matches = [];
+        if (preg_match('/(\d.*)$/i', $release, $matches)) {
+            return trim($matches[1]);
         }
 
         return '';

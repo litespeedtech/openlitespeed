@@ -29,6 +29,7 @@
 #include <main/mainserverconfig.h>
 #include <util/autostr.h>
 #include <util/hashstringmap.h>
+#include <util/ni_fio.h>
 #include <util/stringlist.h>
 #include <util/stringtool.h>
 #include <util/xmlnode.h>
@@ -834,7 +835,7 @@ void HttpMime::updateSuffixMimeHandler()
 
 int HttpMime::loadMime(const char *pPropertyPath)
 {
-    FILE *fpMime = fopen(pPropertyPath, "r");
+    FILE *fpMime = nio_fopen_for_read(pPropertyPath);
     if (fpMime == NULL)
     {
         LS_ERROR("[MIME] Cannot load property file: %s", pPropertyPath);

@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include "systeminfo.h"
+#include <util/ni_fio.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -77,7 +78,7 @@ int SystemInfo::getNumCores()
 {
     char line[256];
     int count = 0;
-    FILE *fh = fopen("/proc/cpuinfo", "r");
+    FILE *fh = nio_fopen_for_read("/proc/cpuinfo");
     if (!fh)
         return -1;
     while (fgets(line, sizeof(line) - 1, fh))

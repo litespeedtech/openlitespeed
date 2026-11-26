@@ -12,6 +12,12 @@ class UIBase extends ProductUI
         return true;
     }
 
+    public static function UsesToolPageStyle($view)
+    {
+        return parent::UsesToolPageStyle($view)
+            || $view === 'compilePHP';
+    }
+
     public static function GetPidLabel()
     {
         return 'OLS PID';

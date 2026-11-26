@@ -29,7 +29,7 @@ class ProductUI extends UIBase
 
     public static function UsesToolPageStyle($view)
     {
-        return in_array($view, array('compilePHP', 'logviewer', 'loginhistory', 'opsauditlog', 'realtimestats', 'blockedips', 'listenervhmap'), true);
+        return in_array($view, array('logviewer', 'loginhistory', 'opsauditlog', 'realtimestats', 'blockedips', 'listenervhmap'), true);
     }
 
     public static function GetPidLabel()

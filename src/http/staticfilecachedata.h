@@ -153,6 +153,8 @@ class StaticFileCacheData : public CacheElement
     LsiModuleData   m_moduleData;
 
     time_t          m_tmLastCheck;
+    char            m_iModesChecked;    //SFCD_MODE_* checked at m_tmLastCheck
+    char            m_iModesReady;      //and found usable
     FileCacheDataEx *m_pGzip;
     FileCacheDataEx *m_pBrotli;
     FileCacheDataEx *m_pZstd;
@@ -168,12 +170,13 @@ class StaticFileCacheData : public CacheElement
     int buildCompressedPaths();
     int detectTrancate();
 
-    int setReadiedCompressData(char compressMode);
+    int setReadiedCompressData(char compressMode, FileCacheDataEx **ppData);
     int compressHelper(AutoStr2 &path, FileCacheDataEx *&pData,
         struct stat &st, int exists, char algo);
 public:
 
-    int readyCompressed(char compressMode);
+    //On success, *ppData (if given) is the compressed copy to send.
+    int readyCompressed(char compressMode, FileCacheDataEx **ppData = NULL);
     const AutoStr2 * getRealPath() { return  &m_real; }
     off_t getFileSize() const   {   return m_fileData.getFileSize();    }
 

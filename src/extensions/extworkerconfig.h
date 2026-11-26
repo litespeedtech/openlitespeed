@@ -60,6 +60,7 @@ class ExtWorkerConfig
     char        m_iAltAddr;
     char        m_iDaemonSuEXEC;
     char        m_iDropCaps;
+    char        m_iAppBindSocket;
 
     uid_t       m_uid;
     gid_t       m_gid;
@@ -140,6 +141,13 @@ public:
 
     short getSelfManaged() const    {   return m_iSelfManaged;      }
     void setSelfManaged(int s)      {   m_iSelfManaged = s;         }
+
+    // When set, the application creates/binds the listening socket itself and
+    // LiteSpeed only connects to it by path. LiteSpeed does NOT pre-create the
+    // socket nor hand it to the child as fd 0. Needed for runtimes that cannot
+    // accept() on an inherited fd (e.g. Bun).
+    short getAppBindSocket() const  {   return m_iAppBindSocket;    }
+    void setAppBindSocket(int s)    {   m_iAppBindSocket = s;       }
 
     char getStartByServer() const   {   return m_iStartByServer;    }
     void setStartByServer(int s)    {   m_iStartByServer = s;       }

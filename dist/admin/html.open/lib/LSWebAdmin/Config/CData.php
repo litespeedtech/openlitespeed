@@ -53,8 +53,8 @@ abstract class CData
     /**
      * A config root is read-only when its own file pulls in other files with an
      * `include` directive (LiteSpeed only round-trips a single flat file). This
-     * is decided per root: a DirectAdmin server/vhost config is include-driven
-     * and stays read-only, while an admin config with no include of its own
+     * is decided per root: an include-driven server/vhost config stays
+     * read-only, while an admin config with no include of its own
      * remains editable even in the same request.
      */
     public function IsReadOnly()

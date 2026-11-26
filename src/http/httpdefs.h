@@ -58,11 +58,11 @@
 #define HEC_RESP_CONT_LEN       (1<<16)
 //#define HEC_RESP_LOC_SET        (1<<17)
 #define HEC_RESP_PROXY          (1<<18)
+#define HEC_RESP_INFORMATIONAL  (1<<19)
 
 
 #define TIMER_PRECISION 10
 
 
 #endif //HTTPDEFS_H_
-
 

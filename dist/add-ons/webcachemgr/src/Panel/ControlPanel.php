@@ -36,7 +36,7 @@ abstract class ControlPanel
     /**
      * @var string
      */
-    const PANEL_API_VERSION = '1.17.12.0';
+    const PANEL_API_VERSION = '1.17.13.1';
 
     /**
      * @since 1.9
@@ -1144,6 +1144,8 @@ abstract class ControlPanel
     public static function checkPanelAPICompatibility( $panelAPIVer )
     {
         $supportedAPIVers = array(
+            '1.17.13.1',
+            '1.17.13.0',
             '1.17.12.0',
             '1.17.11',
             '1.17.10.1',

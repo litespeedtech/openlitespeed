@@ -1405,6 +1405,10 @@ void UpkdHdrBuilder::setMaxHeaderCount(int cnt)
 static lsxpack_err_code validateReqValue(const char *val, int len,
                                          unsigned char mask)
 {
+    if (len > 0
+        && (val[0] == ' ' || val[0] == '\t'
+            || val[len - 1] == ' ' || val[len - 1] == '\t'))
+        return LSXPACK_ERR_BAD_REQ_HEADER;
     const unsigned char *p = (const unsigned char *)val;
     const unsigned char *pEnd = p + len;
     for (; p < pEnd; ++p)
@@ -1461,6 +1465,21 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
     if (hdr == NULL || hdr->buf == NULL)
         return end();
 
+    /* RFC 9114, Section 4.2.2 defines field section size as the sum of each
+     * field's name and value lengths plus 32 bytes.  OLS normally enforces a
+     * limit per UpkdHdrBuilder.  QPACK, however, can create several builders
+     * for one stream before the application gets a chance to consume any of
+     * them, so also enforce the optional stream-wide budget here.
+     */
+    if (cumulative_size)
+    {
+        const size_t field_size = hdr->name_len + hdr->val_len + 32;
+        if (*cumulative_size > max_cumulative_size
+            || field_size > max_cumulative_size - *cumulative_size)
+            return LSXPACK_ERR_HEADERS_TOO_LARGE;
+        *cumulative_size += field_size;
+    }
+
     if (headers->getHeaderCount() > s_max_header_count)
         return LSXPACK_ERR_BAD_REQ_HEADER;
 
@@ -1479,6 +1498,8 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
     if ((idx >= UPK_HDR_METHOD && idx <= UPK_HDR_STATUS)
         || (hdr->name_len > 2 && name[0] == ':'))
     {
+        if (trailer_section)
+            return LSXPACK_ERR_UNNEC_REQ_PSDO_HDR;
         if (regular_header)
             return LSXPACK_ERR_MISPLACED_PSDO_HDR;
         if (hdr->val_len == 0)
@@ -1575,12 +1596,41 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
                 if (err)
                     return err;
             }
-            if (hdr->name_len == 10 && memcmp(name, "connection", 10) == 0)
+            if (hdr->name_len == 10
+                && (memcmp(name, "connection", 10) == 0
+                    || memcmp(name, "keep-alive", 10) == 0))
+                return LSXPACK_ERR_BAD_REQ_HEADER;
+            else if (hdr->name_len == 16
+                     && memcmp(name, "proxy-connection", 16) == 0)
+                return LSXPACK_ERR_BAD_REQ_HEADER;
+            else if (hdr->name_len == 7
+                     && memcmp(name, "upgrade", 7) == 0)
                 return LSXPACK_ERR_BAD_REQ_HEADER;
             else if (hdr->name_len == 6 && memcmp(name, "cookie", 6) == 0)
                 idx = HttpHeader::H_COOKIE;
             else if (hdr->name_len == 17 && memcmp(name, "transfer-encoding", 17) == 0)
                 idx = HttpHeader::H_TRANSFER_ENCODING;
+        }
+        // Normalize regular fields before validation, cookie merging, or
+        // HTTP/1 serialization. Pseudo-header syntax remains unchanged.
+        char *trimmed = val;
+        char *valueEnd = val + hdr->val_len;
+        while (trimmed < valueEnd && (*trimmed == ' ' || *trimmed == '\t'))
+            ++trimmed;
+        while (valueEnd > trimmed
+               && (valueEnd[-1] == ' ' || valueEnd[-1] == '\t'))
+            --valueEnd;
+        if (valueEnd - trimmed != hdr->val_len)
+        {
+            hdr->val_len = valueEnd - trimmed;
+            if (hdr == working)
+            {
+                memmove(val, trimmed, hdr->val_len);
+                memcpy(val + hdr->val_len, "\r\n", 2);
+            }
+            else
+                val = trimmed;
+            lsxpack_header_mark_val_changed(hdr);
         }
         if ((err = validateReqValue(val, hdr->val_len, UPK_VAL_BAD)))
             return err;
@@ -1621,10 +1671,7 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
             return LSXPACK_OK;
         }
         else if (idx == HttpHeader::H_TRANSFER_ENCODING)
-        {
-            if (hdr->val_len == 7 && strncasecmp(val, "chunked", 7) == 0)
-                return LSXPACK_ERR_BAD_REQ_HEADER;
-        }
+            return LSXPACK_ERR_BAD_REQ_HEADER;
         else if (hdr->name_len == 2 && memcmp(name, "te", 2) == 0)
         {
             if (hdr->val_len != 8 || strncasecmp("trailers", val, 8) != 0)
@@ -1636,6 +1683,8 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
         if (hdr == working)
         {
             hdr->app_index = idx;
+            if (idx != UPK_HDR_UNKNOWN)
+                hdr->flags = (lsxpack_flag)(hdr->flags | LSXPACK_APP_IDX);
             headers->m_buf->used(hdr->name_len + hdr->val_len + 4);
             working = NULL;
         }
@@ -1648,7 +1697,7 @@ lsxpack_err_code UpkdHdrBuilder::process(lsxpack_header *hdr)
 
 lsxpack_err_code UpkdHdrBuilder::end()
 {
-    if (!scheme || !headers->isComplete())
+    if (!trailer_section && (!scheme || !headers->isComplete()))
         return LSXPACK_ERR_INCOMPL_REQ_PSDO_HDR;
 
     if (headers->getUrlLen() == 1 && *headers->getUrl() == '*'
@@ -1680,6 +1729,15 @@ lsxpack_header_t *UpkdHdrBuilder::prepareDecode(lsxpack_header_t *hdr,
 {
     assert(!hdr || !hdr->buf || hdr->buf == headers->m_buf->begin());
 
+    if (mini_buf_size > MAX_BUF_SIZE - 2)
+    {
+        if (hdr && hdr == working)
+        {
+            working = NULL;
+            headers->m_lsxpack.pop();
+        }
+        return NULL;
+    }
     if ((size_t)headers->m_buf->available() < mini_buf_size + 2)
     {
         size_t increase_to = (mini_buf_size + 2 + 255) & (~255);
@@ -1717,6 +1775,16 @@ lsxpack_header_t *UpkdHdrBuilder::prepareDecode(lsxpack_header_t *hdr,
     }
     assert(hdr->buf + hdr->name_offset + hdr->val_len <= headers->m_buf->buf_end());
     return hdr;
+}
+
+
+void UpkdHdrBuilder::discardDecodedHeader(lsxpack_header_t *hdr)
+{
+    if (hdr && hdr == working)
+    {
+        working = NULL;
+        headers->m_lsxpack.pop();
+    }
 }
 
 

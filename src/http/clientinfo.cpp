@@ -264,9 +264,10 @@ void ClientInfo::adjustStreamLimitBasedOnHardLimit()
 }
 
 
-int ClientInfo::checkStreamLimit()
+int ClientInfo::checkStreamLimit(int pendingStreams)
 {
-    if (m_iH2Streams + m_iQuicStreams > ClientInfo::getMaxStreamsPerClient())
+    if (m_iH2Streams + m_iQuicStreams + pendingStreams
+        > ClientInfo::getMaxStreamsPerClient())
     {
         if (getAccess() == AC_TRUST)
             //&& (m_iH2Streams + m_iQuicStreams < (limit << 3)))

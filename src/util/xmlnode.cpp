@@ -22,6 +22,7 @@
 
 #include <assert.h>
 #include <ctype.h>
+#include <errno.h>
 #include <expat.h>
 #include <stdio.h>
 #include <string.h>
@@ -535,7 +536,7 @@ static void charHandler(void *data, const char *el, int len)
 XmlNode *XmlTreeBuilder::parse(const char *pFilePath, char *pError,
                                int errBufLen)
 {
-    int fd = open(pFilePath, O_RDONLY);
+    int fd = open(pFilePath, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         snprintf(pError, errBufLen, "Cannot open xml file: %s\n", pFilePath);
@@ -553,8 +554,18 @@ XmlNode *XmlTreeBuilder::parse(const char *pFilePath, char *pError,
     size_t total = 0;
     do
     {
-        size_t len = read(fd, buf, sizeof(buf));
-        done = len < sizeof(buf);
+        ssize_t len = read(fd, buf, sizeof(buf));
+        if (len < 0)
+        {
+            ls_snprintf(pError, errBufLen, "Cannot read xml file: %s: %s\n",
+                        pFilePath, strerror(errno));
+            XML_ParserFree(parser);
+            close(fd);
+            if (tree.m_pRoot)
+                delete tree.m_pRoot;
+            return NULL;
+        }
+        done = len < (ssize_t)sizeof(buf);
         total += len;
         if (XML_Parse(parser, buf, len, done) == XML_STATUS_ERROR)
         {

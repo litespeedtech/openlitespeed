@@ -13,6 +13,7 @@ html {
 h1 {
 	margin-bottom: 32px;
 	word-break: break-all;
+	color: #555;
 }
 
 @media only screen and (max-width: 640px) {
@@ -210,4 +211,10 @@ address {
 	border-color: #afbfe1;
 	outline: 0;
 	box-shadow: 0 0 0 0.2rem rgb(141, 169, 216, 0.25)
+}
+
+@media (prefers-color-scheme: dark) {
+	body {
+		background-color: #000;
+	}
 }

@@ -79,6 +79,27 @@ public:
 
     }
 
+    // Methods whose requests normally carry a body.  HTTP/2 and HTTP/3
+    // requests without Content-Length only wait for end of stream for these.
+    static bool expectReqBody(int method)
+    {
+        switch (method)
+        {
+        case HTTP_POST:
+        case HTTP_PUT:
+        case HTTP_PATCH:
+        case DAV_PROPFIND:
+        case DAV_PROPPATCH:
+        case DAV_LOCK:
+        case DAV_REPORT:
+        case DAV_SEARCH:
+        case HTTP_MKCALENDAR:
+            return true;
+        default:
+            return false;
+        }
+    }
+
 private:
     static const char *s_psMethod[HTTP_METHOD_END];
     static int s_iMethodLen[HTTP_METHOD_END];

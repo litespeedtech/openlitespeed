@@ -34,7 +34,7 @@
 extern lsi_module_t MNAME;
 /***
  * Set the config of this module in SERVER, VHOST and context level as below
- * uploadTmpDir              /tmp/lshttpd/
+ * uploadTmpDir              /tmp/lshttpd/swap/
  * uploadTmpFilePermission   666
  * uploadPassByPath          1
  */
@@ -76,7 +76,7 @@ static void *_parseConfig(module_param_info_t *param, int param_count,
         pConfig->permission = 0666;
         pConfig->byPath = 1;
         pConfig->tmpDir = new AutoStr2;
-        pConfig->tmpDir->setStr( "/tmp/lshttpd/" );
+        pConfig->tmpDir->setStr("/tmp/lshttpd/swap/");
         pConfig->ownDir = 1;
     }
 
