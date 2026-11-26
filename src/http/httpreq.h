@@ -493,7 +493,10 @@ public:
                 && m_lEntityLength == 0) ? 1 : 0;
     }
     const char *getHttp2Settings(int &len) const
-    {   return getHeader("HTTP2-Settings", 14, len);    }
+    {
+        len = 0;
+        return getHeader("HTTP2-Settings", 14, len);
+    }
     //request header
 
     const char *getHeader(size_t index) const

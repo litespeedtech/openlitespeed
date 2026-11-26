@@ -405,9 +405,10 @@ ls_inline ls_blkctrl_t *get_locked_freelist_ptr(size_t size)
         usleep(50);
     }
 
-    *pflist += FREELISTBUCKETS;
-    if (*pflist >= &ls_pool_g.freelists[FREELIST_MULTI][0])
-        *pflist -= FREELIST_MULTI * FREELISTBUCKETS;
+    if (*pflist >= &ls_pool_g.freelists[FREELIST_MULTI - 1][0])
+        *pflist -= (FREELIST_MULTI - 1) * FREELISTBUCKETS;
+    else
+        *pflist += FREELISTBUCKETS;
 
     ls_spinlock_lock(&(*pflist)->lck);
     return *pflist;
