@@ -64,6 +64,8 @@ const char *HttpHeader::s_pHeaderNames[H_HEADER_END + 1] =
     "If-Unmodified-Since",
     "Keep-Alive",
     "Range",
+    "X-Forwarded-For",
+    "Via",
     "Transfer-Encoding",
 
     // request-header
@@ -76,7 +78,6 @@ const char *HttpHeader::s_pHeaderNames[H_HEADER_END + 1] =
     "Date",
     "Trailer",
     "Upgrade",
-    "Via",
     "Warning",
 
     // entity-header
@@ -117,11 +118,12 @@ const char *HttpHeader::s_pHeaderNamesLowercase[H_HEADER_END + 1] =
     "if-unmodified-since",
     "keep-alive",
     "range",
+    "x-forwarded-for",
+    "via",
     "transfer-encoding",
 
     // request-header
     "te",
-    "x-litespeed-purge",
     "expect",
     "max-forwards",
     "proxy-authorization",
@@ -130,7 +132,6 @@ const char *HttpHeader::s_pHeaderNamesLowercase[H_HEADER_END + 1] =
     "date",
     "trailer",
     "upgrade",
-    "via",
     "warning",
 
     // entity-header

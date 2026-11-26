@@ -53,12 +53,14 @@ protected:
     HttpExtProcessor     *m_pProcessor;
     ExtWorker            *m_pWorker;
     AutoBuf               m_respHeaderBuf;
+    AutoBuf               m_respConnectionTokens;
     int                   m_iState;
     int                   m_iRespState;
     int64_t               m_iReqBodySent;
     int64_t               m_iRespBodyRcvd;
     int64_t               m_iRespContentLen;
     unsigned int          m_iRespHeaderSize;
+    int                   m_iClosedBeforeResp;  //see setClosedBeforeResponse()
 
 
     int sendReqBody();
@@ -131,6 +133,13 @@ public:
     int  respHeaderDone();
     int  respHeaderError(int ret);
 
+    bool isResponsePending() const
+    {
+        return !(m_iState & (HEC_ABORT_REQUEST | HEC_ERROR | HEC_FWD_RESP_BODY
+                             | HEC_COMPLETE | HEC_REDIRECT));
+    }
+    void setClosedBeforeResponse(bool closed)
+    {   m_iClosedBeforeResp = closed;     }
     bool isRecoverable();
     int  tryRecover();
     int  isAlive();
@@ -140,6 +149,8 @@ public:
     {   return m_respHeaderBuf.append(pBuf, len);    }
     int getPartialHeaderLen() const
     {   return m_respHeaderBuf.size(); }
+    int addRespConnectionToken(const char *token, int len);
+    bool isRespConnectionToken(const char *name, int len) const;
     int processCompleteRespHeader();
 
     char *getRespBuf(size_t &len);

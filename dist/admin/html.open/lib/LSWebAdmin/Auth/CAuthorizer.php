@@ -4,7 +4,10 @@ namespace LSWebAdmin\Auth;
 
 use LSWebAdmin\I18n\DMsg;
 use LSWebAdmin\Product\Current\Service;
+use LSWebAdmin\Product\Current\ConfigData;
+use LSWebAdmin\Product\Current\ConfigPathResolver;
 use LSWebAdmin\Runtime\SInfo;
+use LSWebAdmin\UI\DInfo;
 use LSWebAdmin\UI\UIBase;
 
 class CAuthorizer
@@ -274,7 +277,7 @@ class CAuthorizer
 
     public function IsValid()
     {
-		if ($_SESSION['valid'] !== true) {
+		if (!isset($_SESSION['valid']) || $_SESSION['valid'] !== true) {
 			return false;
 		}
 
@@ -340,10 +343,7 @@ class CAuthorizer
     /**
      * Apply throttle configuration from admin settings.
      *
-     * Called from ControllerBase after the admin config is loaded, so post-login
-     * throttle checks (e.g. abuse bucket) use admin-configured values. The login
-     * page itself uses the built-in defaults since admin config is not yet loaded
-     * at that point.
+     * Called after the admin config is loaded for post-login checks.
      *
      * @param array $config Keys: 'enabled', 'maxFailures', 'blockWindow', 'maxBackoff'.
      */
@@ -351,6 +351,34 @@ class CAuthorizer
     {
         $auth = self::singleton();
         $auth->_throttle = new IpThrottle(new FileThrottleStore(), $config);
+    }
+
+    private function loadLoginThrottleConfig()
+    {
+        $resolution = ConfigPathResolver::resolve(DInfo::CT_ADMIN);
+        if (!$resolution->HasPath() || !is_readable($resolution->GetPath())) {
+            error_log('[WebAdmin Console] Admin throttle settings unavailable; using login defaults.');
+            return;
+        }
+        $data = new ConfigData(DInfo::CT_ADMIN, $resolution->GetPath());
+        if (!$data->GetRootNode() || $data->GetConfErr()) {
+            error_log('[WebAdmin Console] Could not read admin throttle settings; using login defaults.');
+            return;
+        }
+        $config = [];
+        $fields = [
+            'throttleEnabled' => 'enabled',
+            'throttleMaxFailures' => 'maxFailures',
+            'throttleBlockWindow' => 'blockWindow',
+            'throttleMaxBackoff' => 'maxBackoff',
+        ];
+        foreach ($fields as $field => $key) {
+            $value = $data->GetChildVal($field);
+            if ($value !== null) {
+                $config[$key] = ($key === 'enabled') ? ($value != 0) : (int) $value;
+            }
+        }
+        $this->_throttle = new IpThrottle(new FileThrottleStore(), $config);
     }
 
     /**
@@ -448,7 +476,11 @@ class CAuthorizer
         }
 
         if ($timedout == 1 || $logoff == 1 || $failed == 1) {
-            $this->clear();
+            if ($logoff == 1) {
+                $this->clear();
+            } elseif ($this->IsValid()) {
+                return false;
+            }
 
             if ($timedout == 1) {
                 $msg = DMsg::Err('err_sessiontimeout');
@@ -474,6 +506,8 @@ class CAuthorizer
         }
 
         $clientIp = UIBase::GrabInput('server', 'REMOTE_ADDR');
+
+        $this->loadLoginThrottleConfig();
 
         // Check if IP is blocked before allowing a login attempt.
         if ($clientIp !== '' && $this->_throttle->isBlocked($clientIp, 'login')) {
@@ -503,8 +537,27 @@ class CAuthorizer
             $msgType = 'error';
         }
 
-        if ($userid != null && ($this->authenticate($userid, $pass) === true)) {
-            return false;
+        if ($userid != null) {
+            $auth = $this;
+            $attempt = function () use ($auth, $clientIp, $userid, $pass) {
+                if ($clientIp !== '' && $auth->_throttle->isBlocked($clientIp, 'login')) {
+                    return 'blocked';
+                }
+                return $auth->authenticate($userid, $pass) ? 'success' : 'failure';
+            };
+            $result = ($clientIp !== '')
+                ? $this->_throttle->getStore()->withLoginLock($clientIp, $attempt)
+                : $attempt();
+            if ($result === 'success') {
+                return false;
+            }
+            if ($result === 'blocked') {
+                $status = $this->_throttle->getStatus($clientIp, 'login');
+                $msg = DMsg::UIStr('err_throttled', ['%%minutes%%' => (int) ceil($status['retry_after'] / 60)]);
+                $msgType = 'error';
+            } elseif ($result === false) {
+                error_log('[WebAdmin Console] Unable to lock login throttle; login denied.');
+            }
         }
 
         return true;

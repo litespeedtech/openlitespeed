@@ -59,10 +59,10 @@ class ExtWorker : public HttpHandler
     ReqStats            m_reqStats;
 
 
-    void processPending();
     void failOutstandingReqs();
 
 protected:
+    void processPending();
     void setConfigPointer(ExtWorkerConfig *pConfig)
     {   m_pConfig = pConfig;    }
     virtual ExtConn *newConn() = 0;
@@ -119,6 +119,10 @@ public:
     int  removeReq(ExtRequest *pReq);
     int  processRequest(ExtRequest *pReq, int retry = 0);
     virtual void onTimer();
+    // Whether it is OK to hand out / create a connection now (default yes).
+    // appBindSocket detached workers report not-ready until the app has bound its
+    // socket, so requests stay queued instead of failing connects in a loop.
+    virtual int readyToConnect() { return 1; }
 
     void setState(int state)  {   m_iState = state;   }
     int getState() const        {   return m_iState;    }
@@ -139,6 +143,10 @@ public:
     virtual int startOnDemond(int force) {   return 0;           }
     virtual int runOnStartUp()  {   return 0;           }
     virtual void detectDiedPid() {}
+    // For appBindSocket workers: returns non-zero while the just-spawned app is
+    // still expected to be coming up and binding its own socket, so a connect
+    // failure should be retried instead of triggering a restart.
+    virtual int stillStartingApp() const {   return 0;           }
     bool canStop()
     {
         return m_connPool.getTotalConns() == m_connPool.getFreeConns();

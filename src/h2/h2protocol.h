@@ -228,7 +228,8 @@ public:
 #define H2_FCW_MIN_SIZE             4096
 
 #define MAX_HTTP2_HEADERS_SIZE      65536
-#define MAX_HEADER_TABLE_SIZE       (512 * 1024)
+// A peer advertises a ceiling, not a requested encoder allocation.
+#define MAX_HEADER_TABLE_SIZE       4096
 #define H2_TMP_HDR_BUFF_SIZE        65536
 
 #endif // H2PROTOCOL_H

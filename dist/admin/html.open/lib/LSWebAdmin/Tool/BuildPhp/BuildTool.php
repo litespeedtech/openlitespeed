@@ -3,6 +3,7 @@
 namespace LSWebAdmin\Tool\BuildPhp;
 
 use LSWebAdmin\I18n\DMsg;
+use LSWebAdmin\Util\DownloadMethod;
 
 class BuildTool
 {
@@ -51,32 +52,12 @@ class BuildTool
 
     public function detectDownloadMethod()
     {
-        $os = `uname`;
-        $dlmethod = '';
-
-        if (strpos($os, 'FreeBSD') !== false && $this->probeCommandAvailable('fetch')) {
-            $dlmethod = 'fetch -o';
+        $method = DownloadMethod::detect($this->getProbePath());
+        $commands = ['fetch' => 'fetch -o', 'curl' => 'curl -L -o', 'wget' => 'wget -nv -O'];
+        if ($method === false) {
+            return false;
         }
-
-        if ($dlmethod == '' && strpos($os, 'SunOS') !== false) {
-            if ($this->probeCommandAvailable('curl')) {
-                $dlmethod = 'curl -L -o';
-            } elseif ($this->probeCommandAvailable('wget')) {
-                $dlmethod = 'wget -nv -O';
-            }
-        }
-
-        if ($dlmethod == '') {
-            if ($this->probeCommandAvailable('curl')) {
-                $dlmethod = 'curl -L -o';
-            } elseif ($this->probeCommandAvailable('wget')) {
-                $dlmethod = 'wget -nv -O';
-            } else {
-                return false;
-            }
-        }
-
-        $this->dlmethod = $dlmethod;
+        $this->dlmethod = $commands[$method];
         return true;
     }
 
@@ -307,16 +288,6 @@ class BuildTool
         }
 
         return true;
-    }
-
-    private function probeCommandAvailable($command)
-    {
-        $status = 1;
-        $output = [];
-        $probePath = $this->getProbePath();
-        $cmd = 'PATH=' . escapeshellarg($probePath) . ' command -v ' . escapeshellarg($command) . ' >/dev/null 2>&1';
-        exec($cmd, $output, $status);
-        return $status === 0;
     }
 
     private function getProbePath()

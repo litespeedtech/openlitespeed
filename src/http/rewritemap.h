@@ -59,7 +59,7 @@ class RewriteMap : public HashDataCache
 
     AutoStr             m_sName;
     int                 m_type;
-    long                m_loadTime;
+    int                 m_iStoreGen;
     RewriteMapFile     *m_pStore;
 
     int reloadFromStore();

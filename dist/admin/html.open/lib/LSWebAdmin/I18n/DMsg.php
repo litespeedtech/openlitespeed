@@ -341,7 +341,7 @@ class DMsg
         self::initSupported();
 
         // Command-line runs have no web request to persist the language on.
-        // Converter tools run via admin_php (lsphp), whose SAPI is not "cli",
+        // Converter tools run via the bundled admin PHP, whose SAPI is not "cli",
         // so a missing REQUEST_METHOD is the reliable command-line signal.
         $isWebRequest = (PHP_SAPI !== 'cli' && isset($_SERVER['REQUEST_METHOD']));
 

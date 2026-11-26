@@ -121,7 +121,7 @@ static int loadKeyFromFile(const char *pFileName, STKey_t *pData,
                pStat->st_size);
         return LS_FAIL;
     }
-    if ((fd = nio_open(pFileName, O_RDONLY, 0644)) < 0)
+    if ((fd = nio_open(pFileName, O_RDONLY | O_NONBLOCK, 0644)) < 0)
     {
         LOGERR("Open file failed!  File name '%s', error %s",
                pFileName, strerror(errno));

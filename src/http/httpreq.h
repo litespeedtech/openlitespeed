@@ -67,6 +67,7 @@ enum
 #define CACHE_KEY               (1<<17)
 #define CACHE_PRIVATE_KEY       (1<<18)
 #define AP_USER_DIR             (1<<19)
+#define NATIVE_AUTOINDEX        (1<<20)
 #define LOG_ACCESS_404          (1<<21)
 #define RESP_CONT_LEN_SET       (1<<22)
 
@@ -214,6 +215,7 @@ typedef TObjArrayXpool< key_value_pair > KVPairArray;
 
 class HttpReq
 {
+    friend class AutoIndex;
 private:
     const VHostMap     *m_pVHostMap;
     HioCrypto          *m_pCrypto;
@@ -270,6 +272,7 @@ private:
     char                m_iAcceptGzip;
     char                m_iAcceptBr;
     char                m_iAcceptZstd;
+    uint16_t            m_iAcceptEncodingState;
 
     off_t               m_lEntityLength;
     off_t               m_lEntityFinished;
@@ -327,6 +330,8 @@ private:
     int redirectDir(const char *pURI);
     int processPath(const char *pURI, int uriLen, char *pBuf,
                     char *pBegin, char *pEnd,  int &cacheable);
+    int openStaticFileFd(const char *pPath, int pathLen,
+                         const char *pBegin);
     int processURIEx(const char *pURI, int uriLen, int &cacheable);
     int processMatchList(const HttpContext *pContext, const char *pURI,
                          int iURILen);
@@ -341,6 +346,8 @@ private:
     //parse headers
     int processRequestLine();
     int processHeaderLines();
+    int mergeDupCookieHeaders();
+    void processAcceptEncoding(const char *value, int valueLen);
 
     int translate(const char *pURI, int uriLen,
                   const HttpContext *pContext, char *pReal, int len) const;
@@ -411,7 +418,8 @@ public:
         IS_CAPTCHA_AVOID_TESTED    = 32,
         IS_CAPTCHA_BYPASS   = 64,
         IS_TRUSTED          = 128,
-        IS_BL_COOKIE        = 256
+        IS_BL_COOKIE        = 256,
+        IS_DUP_COOKIE       = 512
     };
 
    explicit HttpReq();
@@ -480,7 +488,12 @@ public:
     int   isWebsocket() const
     {   return ((UPD_PROTO_WEBSOCKET == m_upgradeProto) ? 1 : 0);   }
     int   isHttp2Upgrade() const
-    {   return ((UPD_PROTO_HTTP2 == m_upgradeProto) ? 1 : 0);   }
+    {
+        return (UPD_PROTO_HTTP2 == m_upgradeProto
+                && m_lEntityLength == 0) ? 1 : 0;
+    }
+    const char *getHttp2Settings(int &len) const
+    {   return getHeader("HTTP2-Settings", 14, len);    }
     //request header
 
     const char *getHeader(size_t index) const
@@ -506,7 +519,13 @@ public:
     }
 
     int isHeaderSet(size_t index) const
-    {   return m_commonHeaderOffset[index];     }
+    {
+        if (index >= HttpHeader::H_HEADER_END)
+            return 0;
+        return (index < HttpHeader::H_TE
+                ? m_commonHeaderOffset[index]
+                : m_otherHeaderOffset[index - HttpHeader::H_TE]);
+    }
     int getHeaderLen(size_t index) const
     {
         if (index >= HttpHeader::H_HEADER_END)
@@ -517,6 +536,7 @@ public:
     }
 
     int dropReqHeader(int index);
+    int dropConnectionHeaders();
 
     const char *getHostStr()
     {   return m_headerBuf.getp(m_iHostOff);    }
@@ -746,6 +766,8 @@ public:
     {   return m_pCrypto || (m_iReqFlag & IS_HTTPS_MASK) != 0;    }
     int isForwardedHttps() const
     {   return m_iReqFlag & IS_FORWARDED_HTTPS;   }
+    void clearForwardedHttps()
+    {   m_iReqFlag &= ~IS_FORWARDED_HTTPS;        }
     void setHttps()     {    m_iReqFlag |= IS_HTTPS;   }
 
     bool isFavicon() const      {   return (m_iUrlType == URL_FAVICON); }
@@ -844,6 +866,11 @@ public:
     const char *skipSpace(const char *pOrg, const char *pDest);
     bool validateHeaderName(const char *name, int name_len);
     int processHeader(int index);
+    bool validateConnectionOptions() const;
+    bool hasConnectionOption(const char *token, int len) const;
+    int getHttp2SettingsCount() const;
+    bool isHttp2SettingsValid() const;
+    int processExpectHeader(const char *value, int len);
     int processUnknownHeader(key_value_pair* pCurHeader,
                              const char* name, const char* value);
     int processUnpackedHeaders(UnpackedHeaders *header);

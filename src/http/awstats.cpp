@@ -59,7 +59,7 @@ Awstats::~Awstats()
 
 static int copyFile(const char *pSrc, const char *pDest)
 {
-    int fd = open(pSrc, O_RDONLY);
+    int fd = open(pSrc, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         LS_ERROR("Can not open Awstats model configuration file[%s]: %s",
@@ -236,7 +236,7 @@ int Awstats::createConfigFile(char *pModel, const HttpVHost *pVHost)
     //      DirData="..."
     //      DirCgi="..."
     //      DirIcons="/awstats/icon"
-    int fd = open(pModel, O_RDONLY);
+    int fd = open(pModel, O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         LS_ERROR("Can not open Awstats model configuration file[%s]: %s",

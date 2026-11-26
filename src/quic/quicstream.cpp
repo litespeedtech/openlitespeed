@@ -78,6 +78,9 @@ int QuicStream::processHdrSet(void *hdr_set)
 {
     assert(hdr_set);
     UpkdHdrBuilder *builder = (UpkdHdrBuilder *)hdr_set;
+    if (m_qpackHeaderSets == 0)
+        m_qpackDecodedSize = builder->getCumulativeSize();
+    m_qpackHeaderSets = 1;
     UnpackedHeaders *hdrs = builder->retrieveHeaders();
     delete builder;
     assert(hdrs);
@@ -535,7 +538,7 @@ int QuicStream::getEnv(HioCrypto::ENV id, char *&val, int maxValLen)
     int len, size;
     enum lsquic_version ver;
 
-    if (maxValLen < 0)
+    if (!val || maxValLen <= 0)
         return 0;
 
     /* In the code below, we always NUL-terminate the string */
@@ -584,8 +587,8 @@ int QuicStream::getEnv(HioCrypto::ENV id, char *&val, int maxValLen)
         size = lsquic_conn_crypto_keysize(pConn);
         if (size < 0)
             return 0;
-        len = snprintf(val, maxValLen - 1, "%d", size << 3);
-        if (len > maxValLen - 1)
+        len = snprintf(val, maxValLen, "%d", size << 3);
+        if (len < 0 || len >= maxValLen)
             return 0;
         return len;
 
@@ -593,8 +596,8 @@ int QuicStream::getEnv(HioCrypto::ENV id, char *&val, int maxValLen)
         size = lsquic_conn_crypto_alg_keysize(pConn);
         if (size < 0)
             return 0;
-        len = snprintf(val, maxValLen - 1, "%d", size << 3);
-        if (len > maxValLen - 1)
+        len = snprintf(val, maxValLen, "%d", size << 3);
+        if (len < 0 || len >= maxValLen)
             return 0;
         return len;
 

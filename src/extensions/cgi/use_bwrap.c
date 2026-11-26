@@ -227,7 +227,7 @@ static int bwrap_file(int passwd, char *begin_param, char *wildcard, int *argc,
         return -1;
     }
 
-    if (!(fh = fopen(filename, "r")))
+    if (!(fh = ns_fopen_for_read(filename)))
     {
         set_cgi_error("Error opening", filename);
         if (ids)
@@ -407,11 +407,11 @@ static int bwrap_copy(lscgid_t *pCGI, int try, char *begin_param, char *wildcard
         ls_stderr("bwrap: copy source is not a regular file: %s\n", source);
         goto fail;
     }
-    /* COPY paths come from the administrator's sandbox configuration.  File
-     * ownership is advisory for copied data, unlike executable/config checks. */
-    if (geteuid() == 0 && check_root_copy_source(source))
-        ls_stderr("bwrap: warning: copy source policy check failed for %s; "
-                  "continuing copy\n", source);
+    /* COPY paths may contain expanded variables.  Skip a source whose path a
+     * non-root user could redirect, while allowing protected service-owned
+     * data such as /etc/exim.jail/<user>.conf. */
+    if (geteuid() == 0 && check_root_copy_source_fd(source, fd))
+        goto fail;
     if (bwrap_fit_copy_pipe(data[1], st.st_size) == -1)
     {
         ls_stderr("bwrap: copy source %s (%lld bytes) does not fit the copy "

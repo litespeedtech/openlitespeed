@@ -188,7 +188,7 @@ typedef enum {
 static int read_strfile(const char *filename, int *found, size_t str_len, 
                         char *str)
 {
-    int fd = open(filename, O_RDONLY);
+    int fd = open(filename, O_RDONLY | O_NONBLOCK);
     ssize_t len;
     if (fd == -1)
     {
@@ -277,7 +277,7 @@ static int ns_read_disabled()
     char pathname[NOSANDBOX_MAX_FILE_LEN / 2], filename[NOSANDBOX_MAX_FILE_LEN];
     snprintf(filename, sizeof(filename), "%s/lsns/conf/ns_disabled_uids.conf",
              ns_lsws_home(pathname, sizeof(pathname)));
-    FILE *fh = fopen(filename, "r");
+    FILE *fh = ns_fopen_for_read(filename);
     if (!fh)
     {
         DEBUG_MESSAGE("Error reading disabled file: %s: %s, ok to not be there\n", 
@@ -476,12 +476,29 @@ static int drop_privs (uid_t uid, gid_t gid, int keep_requested_caps,
     /* Drop root uid */
     if (!already_changed_uid)
         DEBUG_MESSAGE("drop_privs, setuid from %d to %d\n", getuid(), uid);
-    if (!already_changed_uid && (setgid(gid) < 0 || setuid(uid) < 0))
+    if (!already_changed_uid)
     {
-        int err = errno;
-        DEBUG_MESSAGE("Namespace error switch to uid/gid: %s\n", strerror(err));
-        ls_stderr("Namespace error switch to uid/gid: %s\n", strerror(err));
-        return nsopts_rc_from_errno(err);
+        /* As setUIDs(): the account's groups, not lscgid's. */
+        int err;
+        if (setgid(gid) < 0)
+        {
+            err = errno;
+            ls_stderr("Namespace error in setgid(%d): %s\n", gid, strerror(err));
+            return nsopts_rc_from_errno(err);
+        }
+        if (rootcheck_set_account_groups(uid, gid) < 0)
+        {
+            err = errno;
+            ls_stderr("Namespace error setting groups for uid %d: %s\n", uid,
+                      strerror(err));
+            return nsopts_rc_from_errno(err);
+        }
+        if (setuid(uid) < 0)
+        {
+            err = errno;
+            ls_stderr("Namespace error in setuid(%d): %s\n", uid, strerror(err));
+            return nsopts_rc_from_errno(err);
+        }
     }
 
     rc = drop_all_caps(keep_requested_caps);
@@ -620,7 +637,6 @@ static int switch_to_user_with_privs(lscgid_t *pCGI, int persisted)
         return nsopts_rc_from_errno(err);
     }
     
-    struct passwd *pw = getpwuid(pCGI->m_data.m_uid);
     if (setgid(pCGI->m_data.m_gid) < 0)
     {
         int err = errno;
@@ -628,14 +644,8 @@ static int switch_to_user_with_privs(lscgid_t *pCGI, int persisted)
                   strerror(err));
         return nsopts_rc_from_errno(err);
     }
-    if (pw && pw->pw_gid == pCGI->m_data.m_gid && 
-        initgroups(pw->pw_name, pCGI->m_data.m_gid) < 0)
-    {
-        int err = errno;
-        ls_stderr("Namespace error in initgroups: %s\n", strerror(err));
-        return nsopts_rc_from_errno(err);
-    }
-    if (setgroups(1, &pCGI->m_data.m_gid) < 0)
+    if (rootcheck_set_account_groups(pCGI->m_data.m_uid,
+                                     pCGI->m_data.m_gid) < 0)
     {
         int err = errno;
         ls_stderr("Namespace error in setgroups: %s\n", strerror(err));
@@ -999,7 +1009,7 @@ static int create_strnums(lscgid_t *pCGI, SetupOp *op, char *work_str,
 static int extract_filedata(SetupOp *op, char *strnums)
 {
     char *filename = (op->type == SETUP_MAKE_GROUP) ? "/etc/group":"/etc/passwd";
-    FILE *fh = fopen(filename, "r");
+    FILE *fh = ns_fopen_for_read(filename);
     char line[256];    
     int op_dest_len = 0;
     
@@ -1303,9 +1313,8 @@ static int setup_copy(lscgid_t *pCGI, SetupOp *op, int index)
         ls_stderr("Namespace copy source is not a regular file: %s\n", op->source);
         goto fail;
     }
-    if (geteuid() == 0 && check_root_copy_source(op->source))
-        ls_stderr("Namespace warning: copy source policy check failed for %s; "
-                  "continuing copy\n", op->source);
+    if (geteuid() == 0 && check_root_copy_source_fd(op->source, fd))
+        goto fail;
     if (pipe(fds))
     {
         int err = errno;
@@ -2060,7 +2069,7 @@ static int create_file_stat(lscgid_t *pCGI, const char *path, struct stat *st)
     }
     else
     {
-        fd = open(path, 0);
+        fd = open(path, O_RDONLY | O_NONBLOCK);
         if (fd == -1)
         {
             int err = errno;
@@ -3303,7 +3312,13 @@ int ns_exec_ols(lscgid_t *pCGI, int *done)
         s_ns_did_init_engine = 1;
         int rc = ns_init_engine(ns_getenv(pCGI, LS_NS_CONF), 0);
         if (rc != 1)
-            return rc;
+        {
+            /* A namespace was explicitly requested.  Continuing after a
+             * failed engine initialization would run it unsandboxed. */
+            ls_stderr("Namespace initialization failed; refusing to run "
+                      "the request outside its sandbox\n");
+            return 500;
+        }
     }
     return ns_exec(pCGI, 0, done);
 }

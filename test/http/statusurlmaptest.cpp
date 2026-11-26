@@ -21,6 +21,7 @@
 #include "statusurlmaptest.h"
 #include <http/statusurlmap.h>
 #include <util/autostr.h>
+#include <stdio.h>
 #include "unittest-cpp/UnitTest++.h"
 
 static const AutoStr2 *getMappedUrl(const StatusUrlMap &map, int code)
@@ -58,6 +59,43 @@ TEST(StatusUrlMapTest_test)
     CHECK(map1.setStatusUrlMap(499, "/url499") == -1);
     CHECK(map1.setStatusUrlMap(511, "/url506") == -1);
 
+}
+
+TEST(HttpStatusCodeTest_rejectNonDigitStatusBytes)
+{
+    const char *invalid[] = { "/00", "2/0", "20/" };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        CHECK_EQUAL(LS_FAIL,
+                    HttpStatusCode::getInstance().codeToIndex(invalid[i]));
+}
+
+TEST(HttpStatusCodeTest_preservePredefinedStatusCodes)
+{
+    HttpStatusCode &codes = HttpStatusCode::getInstance();
+    for (int index = SC_100; index < SC_END; ++index)
+    {
+        int code = codes.indexToCode(index);
+        char value[4];
+        snprintf(value, sizeof(value), "%03d", code);
+        CHECK_EQUAL(index, codes.codeToIndex(code));
+        CHECK_EQUAL(index, codes.codeToIndex(value));
+        CHECK_EQUAL(0, memcmp(value, codes.getCodeString(index), 3));
+    }
+    CHECK_EQUAL(LS_FAIL, codes.codeToIndex(99u));
+    CHECK_EQUAL(LS_FAIL, codes.codeToIndex(600u));
+}
+
+TEST(HttpStatusCodeTest_rejectUnlistedStatusCodes)
+{
+    const unsigned codes[] = { 104, 209, 226, 299, 309, 399, 452, 499, 511, 520, 599 };
+    for (const unsigned *p = codes;
+         p < codes + sizeof(codes) / sizeof(codes[0]); ++p)
+    {
+        char value[4];
+        snprintf(value, sizeof(value), "%03u", *p);
+        CHECK_EQUAL(LS_FAIL, HttpStatusCode::getInstance().codeToIndex(*p));
+        CHECK_EQUAL(LS_FAIL, HttpStatusCode::getInstance().codeToIndex(value));
+    }
 }
 
 #endif

@@ -4,7 +4,7 @@
  * LiteSpeed Web Server Cache Manager
  *
  * @author    Michael Alegre
- * @copyright 2018-2025 LiteSpeed Technologies, Inc.
+ * @copyright 2018-2026 LiteSpeed Technologies, Inc.
  * *******************************************
  */
 
@@ -653,6 +653,8 @@ class WPCaller
      *     files.
      * @throws LSCMException  Thrown indirectly by $this->downloadLSCWPZip()
      *     call.
+     * @throws LSCMException  Thrown indirectly by
+     *     PluginVersion::tryCopyLscwpDefaultConf() call.
      * @throws LSCMException  Thrown indirectly by $this->enable_lscwp() call.
      * @throws LSCMException  Thrown indirectly by
      *     $this->removeLscwpPluginFiles() call.
@@ -1707,6 +1709,127 @@ class WPCaller
     }
 
     /**
+     * Build the list of WordPress files, relative to the installation root,
+     * that initWp() includes after loading WordPress with SHORTINIT.
+     *
+     * Version gates compare against final releases (x.y.0), so a pre-release
+     * (e.g. 6.1-RC1) misses the includes of its own version. The 7.0-alpha
+     * gate is the exception.
+     *
+     * @since 1.17.13.1
+     *
+     * @param string $wpVersion  Detected WordPress version ($wp_version).
+     *
+     * @return string[]
+     */
+    private static function getWpIncludeFiles( $wpVersion )
+    {
+        $includeFiles = [
+            '/wp-load.php',
+            '/wp-includes/default-constants.php',
+            '/wp-includes/formatting.php',
+            '/wp-includes/meta.php',
+            '/wp-includes/l10n.php',
+            '/wp-includes/class-wp-walker.php',
+            '/wp-includes/capabilities.php'
+        ];
+
+        if ( Util::betterVersionCompare($wpVersion, '4.4.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-roles.php';
+            $includeFiles[] = '/wp-includes/class-wp-role.php';
+            $includeFiles[] = '/wp-includes/class-wp-user.php';
+            $includeFiles[] = '/wp-includes/rest-api.php';
+            $includeFiles[] = '/wp-includes/class-wp-http-encoding.php';
+            $includeFiles[] = '/wp-includes/class-wp-http-proxy.php';
+            $includeFiles[] = '/wp-includes/class-wp-http-response.php';
+            $includeFiles[] = '/wp-includes/class-wp-http-curl.php';
+            $includeFiles[] = '/wp-includes/class-wp-http-cookie.php';
+        }
+
+        $includeFiles[] = '/wp-includes/query.php';
+        $includeFiles[] = '/wp-includes/theme.php';
+        $includeFiles[] = '/wp-includes/class-wp-theme.php';
+        $includeFiles[] = '/wp-includes/user.php';
+        $includeFiles[] = '/wp-includes/general-template.php';
+        $includeFiles[] = '/wp-includes/link-template.php';
+        $includeFiles[] = '/wp-includes/post.php';
+        $includeFiles[] = '/wp-includes/kses.php';
+
+        if ( Util::betterVersionCompare($wpVersion, '7.0-alpha', '>=') ) {
+            /**
+             * Since WordPress 7.0, kses (e.g. wp_kses_hair()) uses the HTML
+             * API, which SHORTINIT skips. A fixed list in wp-settings.php
+             * order, not parsed from the tenant's copy; 6.9 already ships all
+             * 14, so 7.0 pre-releases have them. Not loaded on 6.x, whose set
+             * varies and which has not failed.
+             */
+            $includeFiles[] = '/wp-includes/html-api/html5-named-character-references.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-attribute-token.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-span.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-doctype-info.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-text-replacement.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-decoder.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-tag-processor.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-unsupported-exception.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-active-formatting-elements.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-open-elements.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-token.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-stack-event.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-processor-state.php';
+            $includeFiles[] = '/wp-includes/html-api/class-wp-html-processor.php';
+        }
+
+        $includeFiles[] = '/wp-includes/cron.php';
+        $includeFiles[] = '/wp-includes/update.php';
+        $includeFiles[] = '/wp-includes/shortcodes.php';
+        $includeFiles[] = '/wp-includes/http.php';
+
+        if ( Util::betterVersionCompare($wpVersion, '5.9.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-http.php';
+        }
+        else {
+            $includeFiles[] = '/wp-includes/class-http.php';
+        }
+
+        if ( Util::betterVersionCompare($wpVersion, '4.6.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-http-requests-response.php';
+        }
+
+        if ( Util::betterVersionCompare($wpVersion, '4.7.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-http-requests-hooks.php';
+
+            /**
+             * Content contained in /wp-includes/query.php for earlier versions.
+             */
+            $includeFiles[] = '/wp-includes/class-wp-query.php';
+        }
+
+        if ( Util::betterVersionCompare($wpVersion, '5.0.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/blocks.php';
+            $includeFiles[] = '/wp-includes/class-wp-block-parser.php';
+        }
+
+        if ( Util::betterVersionCompare($wpVersion, '6.1.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-textdomain-registry.php';
+        }
+
+        $includeFiles[] = '/wp-includes/ms-functions.php';
+        $includeFiles[] = '/wp-includes/ms-deprecated.php';
+        $includeFiles[] = '/wp-includes/pluggable.php';
+        $includeFiles[] = '/wp-admin/includes/plugin.php';
+        $includeFiles[] = '/wp-admin/includes/file.php';
+        $includeFiles[] = '/wp-admin/includes/class-wp-upgrader.php';
+        $includeFiles[] = '/wp-admin/includes/misc.php';
+        $includeFiles[] = '/wp-admin/includes/template.php';
+
+        if ( Util::betterVersionCompare($wpVersion, '6.5.0', '>=') ) {
+            $includeFiles[] = '/wp-includes/class-wp-plugin-dependencies.php';
+        }
+
+        return $includeFiles;
+    }
+
+    /**
      *
      * WP Variables: $wpdb, $shortcode_tags
      *
@@ -1790,86 +1913,7 @@ class WPCaller
          */
         $this->setEnvVar('HTTP_HOST', $serverName);
 
-        /**
-         * Version specific includes may fail on RC releases.
-         */
-
-        $includeFiles = [
-            '/wp-load.php',
-            '/wp-includes/default-constants.php',
-            '/wp-includes/formatting.php',
-            '/wp-includes/meta.php',
-            '/wp-includes/l10n.php',
-            '/wp-includes/class-wp-walker.php',
-            '/wp-includes/capabilities.php'
-        ];
-
-        if ( Util::betterVersionCompare($wp_version, '4.4.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-roles.php';
-            $includeFiles[] = '/wp-includes/class-wp-role.php';
-            $includeFiles[] = '/wp-includes/class-wp-user.php';
-            $includeFiles[] = '/wp-includes/rest-api.php';
-            $includeFiles[] = '/wp-includes/class-wp-http-encoding.php';
-            $includeFiles[] = '/wp-includes/class-wp-http-proxy.php';
-            $includeFiles[] = '/wp-includes/class-wp-http-response.php';
-            $includeFiles[] = '/wp-includes/class-wp-http-curl.php';
-            $includeFiles[] = '/wp-includes/class-wp-http-cookie.php';
-        }
-
-        $includeFiles[] = '/wp-includes/query.php';
-        $includeFiles[] = '/wp-includes/theme.php';
-        $includeFiles[] = '/wp-includes/class-wp-theme.php';
-        $includeFiles[] = '/wp-includes/user.php';
-        $includeFiles[] = '/wp-includes/general-template.php';
-        $includeFiles[] = '/wp-includes/link-template.php';
-        $includeFiles[] = '/wp-includes/post.php';
-        $includeFiles[] = '/wp-includes/kses.php';
-        $includeFiles[] = '/wp-includes/cron.php';
-        $includeFiles[] = '/wp-includes/update.php';
-        $includeFiles[] = '/wp-includes/shortcodes.php';
-        $includeFiles[] = '/wp-includes/http.php';
-
-        if ( Util::betterVersionCompare($wp_version, '5.9.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-http.php';
-        }
-        else {
-            $includeFiles[] = '/wp-includes/class-http.php';
-        }
-
-        if ( Util::betterVersionCompare($wp_version, '4.6.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-http-requests-response.php';
-        }
-
-        if ( Util::betterVersionCompare($wp_version, '4.7.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-http-requests-hooks.php';
-
-            /**
-             * Content contained in /wp-includes/query.php for earlier versions.
-             */
-            $includeFiles[] = '/wp-includes/class-wp-query.php';
-        }
-
-        if ( Util::betterVersionCompare($wp_version, '5.0.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/blocks.php';
-            $includeFiles[] = '/wp-includes/class-wp-block-parser.php';
-        }
-
-        if ( Util::betterVersionCompare($wp_version, '6.1.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-textdomain-registry.php';
-        }
-
-        $includeFiles[] = '/wp-includes/ms-functions.php';
-        $includeFiles[] = '/wp-includes/ms-deprecated.php';
-        $includeFiles[] = '/wp-includes/pluggable.php';
-        $includeFiles[] = '/wp-admin/includes/plugin.php';
-        $includeFiles[] = '/wp-admin/includes/file.php';
-        $includeFiles[] = '/wp-admin/includes/class-wp-upgrader.php';
-        $includeFiles[] = '/wp-admin/includes/misc.php';
-        $includeFiles[] = '/wp-admin/includes/template.php';
-
-        if ( Util::betterVersionCompare($wp_version, '6.5.0', '>=') ) {
-            $includeFiles[] = '/wp-includes/class-wp-plugin-dependencies.php';
-        }
+        $includeFiles = self::getWpIncludeFiles($wp_version);
 
         set_error_handler('\Lsc\Wp\WPCaller::warning_handler');
 

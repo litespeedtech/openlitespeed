@@ -41,6 +41,7 @@
 
 
 static char s_achForwardHttps[] = "X-Forwarded-Proto: https\r\n";
+static char s_achForwardHttp[] = "X-Forwarded-Proto: http\r\n";
 static char s_achForwardHost[] = "X-Forwarded-Host: ";
 static char s_achChunkedEncoding[] = "Transfer-Encoding: chunked\r\n";
 
@@ -221,7 +222,7 @@ int ProxyConn::doWrite()
 }
 
 
-int ProxyConn::addForwardedFor(const char *pBegin)
+int ProxyConn::addForwardedFor()
 {
     HttpSession *pSession = getConnector()->getHttpSession();
     HttpReq *pReq = pSession->getReq();
@@ -250,16 +251,7 @@ int ProxyConn::addForwardedFor(const char *pBegin)
     pExtraHeader[headerLen++] = '\r';
     pExtraHeader[headerLen++] = '\n';
     if (*pForward)
-    {
-        if ((pBegin + m_iTotalPending) -
-            (pForward + pReq->getHeaderLen(HttpHeader::H_X_FORWARDED_FOR)) == 2)
-        {
-            const char *p = pForward -= 16;
-            while (*(p - 1) != '\n')
-                --p;
-            m_iTotalPending = p - pBegin;
-        }
-    }
+        pReq->dropReqHeader(HttpHeader::H_X_FORWARDED_FOR);
     return headerLen;
 }
 
@@ -274,6 +266,23 @@ int ProxyConn::sendReqHeader()
         pReq->dropUnknownReqHeader("X-LSCACHE", 9);
         pReq->dropUnknownReqHeader("X-LITEMAGE", 10);
     }
+    if (pReq->dropConnectionHeaders() == LS_FAIL)
+        return LS_FAIL;
+    pReq->dropUnknownReqHeader("X-Forwarded-Host", 16);
+    pReq->dropUnknownReqHeader("X-Forwarded-Proto", 17);
+    pReq->dropUnknownReqHeader("X-Forwarded-Scheme", 18);
+    pReq->dropReqHeader(HttpHeader::H_KEEP_ALIVE);
+    pReq->dropReqHeader(HttpHeader::H_TE);
+    pReq->dropReqHeader(HttpHeader::H_TRAILER);
+    pReq->dropReqHeader(HttpHeader::H_UPGRADE);
+    pReq->dropReqHeader(HttpHeader::H_PROXY_AUTH);
+    pReq->dropUnknownReqHeader("Keep-Alive", 10);
+    pReq->dropUnknownReqHeader("TE", 2);
+    pReq->dropUnknownReqHeader("Trailer", 7);
+    pReq->dropUnknownReqHeader("Upgrade", 7);
+    pReq->dropUnknownReqHeader("Proxy-Authorization", 19);
+    pReq->dropUnknownReqHeader("Proxy-Connection", 16);
+    pReq->dropUnknownReqHeader("Accept-Encoding", 15);
     const char *pBegin = pReq->getOrgReqLine();
     m_iTotalPending = pReq->getHttpHeaderLen();
     int newReqLineLen = 0;
@@ -285,20 +294,51 @@ int ProxyConn::sendReqHeader()
         --m_iTotalPending;
 
     if (pSession->shouldIncludePeerAddr())
-        headerLen = addForwardedFor(pBegin);
-    if (pReq->getContentLength() != LSI_BODY_SIZE_CHUNK)
     {
-        if (pReq->isHeaderSet(HttpHeader::H_TRANSFER_ENCODING))
-            pReq->dropReqHeader(HttpHeader::H_TRANSFER_ENCODING);
+        pReq->dropUnknownReqHeader("X-Forwarded-For", 15);
+        headerLen = addForwardedFor();
     }
+    if (pReq->isHeaderSet(HttpHeader::H_TRANSFER_ENCODING))
+        pReq->dropReqHeader(HttpHeader::H_TRANSFER_ENCODING);
 
-    //Forward the client's own "Accept-Encoding" header to the backend
-    //as-is, so encodings other than gzip (e.g. "br") aren't clobbered.
+    //Only offer the backend encodings the response path can handle: gzip,
+    //which OLS can decompress for clients or modules that need it, and br
+    //when the client accepts it and no module needs a decompressed body,
+    //since br is passed through as-is. Anything else the client listed,
+    //e.g. "zstd" or "*", must not reach the backend. The header is
+    //rewritten in place; a value too short for "gzip" is blanked, which
+    //asks for identity.
     //If the client sent none, add "gzip" so the backend<->OLS leg can
-    //still be compressed; OLS decompresses it before replying to a
-    //client that didn't ask for gzip (see HttpSession::setupGzipFilter).
+    //still be compressed (see HttpSession::setupGzipFilter).
     char *pAE = (char *)pReq->getHeader(HttpHeader::H_ACC_ENCODING);
-    if (!*pAE)
+    if (*pAE)
+    {
+        int len = pReq->getHeaderLen(HttpHeader::H_ACC_ENCODING);
+        int offerBr = (pReq->brAcceptable() & REQ_BR_ACCEPT)
+            && ((pSession->getSessionHooks()->getFlag(LSI_HKPT_RECV_RESP_BODY)
+                 | pSession->getSessionHooks()->getFlag(LSI_HKPT_SEND_RESP_BODY))
+                & LSI_FLAG_DECOMPRESS_REQUIRED) == 0;
+        const char *pOffer = "";
+        int offerLen = 0;
+        if (offerBr && len >= 7)
+        {
+            pOffer = "gzip,br";
+            offerLen = 7;
+        }
+        else if (offerBr && len >= 2)
+        {
+            pOffer = "br";
+            offerLen = 2;
+        }
+        else if (len >= 4)
+        {
+            pOffer = "gzip";
+            offerLen = 4;
+        }
+        memmove(pAE, pOffer, offerLen);
+        memset(pAE + offerLen, ' ', len - offerLen);
+    }
+    else
     {
         pExtraHeader = m_extraHeader;
         headerLen += 23;
@@ -359,6 +399,11 @@ int ProxyConn::sendReqHeader()
     {
         m_iovec.append(s_achForwardHttps, sizeof(s_achForwardHttps) - 1);
         m_iTotalPending += sizeof(s_achForwardHttps) - 1;
+    }
+    else
+    {
+        m_iovec.append(s_achForwardHttp, sizeof(s_achForwardHttp) - 1);
+        m_iTotalPending += sizeof(s_achForwardHttp) - 1;
     }
 
     if (pReq->getContentLength() < 0)
@@ -516,6 +561,7 @@ int ProxyConn::read(char *pBuf , int size)
         errno = ECONNRESET;
     if (ret > 0)
     {
+        markRespStarted();  //TLS reads bypass ExtConn::read()
         m_iRespRecv += ret;
         //::write( 1, pBuf, ret );
         len += ret;
@@ -589,6 +635,7 @@ int ProxyConn::readv(struct iovec *vector, int count)
 //            ++pVec;
 //            left -= writeLen;
 //        }
+        markRespStarted();  //TLS reads bypass ExtConn::readv()
         m_iRespRecv += ret;
         total += ret;
         return total;
@@ -672,6 +719,7 @@ int ProxyConn::processResp()
             len = ExtConn::read(p, RESP_HEADER_BUF_SIZE);
         if (len <= 0)
             return len;
+        markRespStarted();  //TLS reads bypass ExtConn::read()
 
         m_iRespHeaderRecv += len;
         m_iRespRecv += len;
@@ -701,6 +749,10 @@ int ProxyConn::processResp()
             HttpReq *pReq = pHEC->getHttpSession()->getReq();
             if (pReq->noRespBody())
             {
+                if (len == 0 && !isToClose()
+                    && !(respState & HEC_RESP_CONN_CLOSE)
+                    && hasPendingResponseData())
+                    keepAliveOff();
                 incReqProcessed();
                 if (len > 0)
                     abort();
@@ -729,7 +781,7 @@ int ProxyConn::processResp()
             if (m_iRespBodySize == LSI_BODY_SIZE_CHUNK)
                 setupChunkIS();
             else if (!(respState & HEC_RESP_CONT_LEN))
-                m_iRespBodySize = INT_MAX;
+                m_iRespBodySize = INT64_MAX;
 
             m_pBufBegin = pBuf;
             m_pBufEnd = pBuf + len;
@@ -831,6 +883,13 @@ int ProxyConn::readRespBody()
             }
         }
     }
+    if (!isToClose() && !(pHEC->getRespState() & HEC_RESP_CONN_CLOSE)
+        && hasPendingResponseData())
+    {
+        LS_DBG_L(this, "Backend has pending data or a closed socket after "
+                 "the response body; close the connection.");
+        keepAliveOff();
+    }
     incReqProcessed();
     if (pHEC->getRespState() & HEC_RESP_CONN_CLOSE)
         setState(CLOSING);
@@ -839,6 +898,27 @@ int ProxyConn::readRespBody()
     pHEC->endResponse(0, 0);
     return ret;
 
+}
+
+
+bool ProxyConn::hasPendingResponseData()
+{
+    if ((m_pBufBegin && m_pBufEnd && m_pBufEnd > m_pBufBegin)
+        || (m_pChunkIS && m_pChunkIS->getBufSize() > 0))
+        return true;
+    if (m_ssl && (!m_ssl->getSSL() || m_ssl->hasPendingIn()))
+        return true;
+
+    // TLS can have unread records on the socket as well as buffered input.
+    // Conservatively close even if those records contain only TLS controls.
+    char byte;
+    int ret;
+    do
+    {
+        ret = ::recv(getfd(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    }
+    while (ret < 0 && errno == EINTR);
+    return ret >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
 }
 
 
@@ -884,6 +964,10 @@ int ProxyConn::doError(int err)
 int ProxyConn::addRequest(ExtRequest *pReq)
 {
     assert(pReq);
+    // Covers both pooled checkout and direct handoff to a queued request.
+    // Check before reset() discards buffers and before sending request bytes.
+    if (getState() == PROCESSING && hasPendingResponseData())
+        close();
     setConnector((HttpExtConnector *)pReq);
     reset();
     m_lReqBeginTime = time(NULL);

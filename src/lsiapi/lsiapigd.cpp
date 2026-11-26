@@ -237,7 +237,7 @@ static int recover_file_gdata(lsi_gdata_cont_t *containerInfo,
         need_del_file = 1;
     else
     {
-        fd = open(file_path, O_RDONLY);
+        fd = open(file_path, O_RDONLY | O_NONBLOCK);
         if (fd != -1)
         {
             if (read(fd, &tmExpire, sizeof(tmExpire)) != sizeof(tmExpire) ||

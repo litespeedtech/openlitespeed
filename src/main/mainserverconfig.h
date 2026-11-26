@@ -41,7 +41,6 @@ private:
     AutoStr         m_sServerRoot;
     AutoStr         m_sGroup;
     AutoStr         m_sUser;
-    AutoStr         m_sAutoIndexURI;
     AutoStr2        m_sChroot;
     int             m_iCrashGuard;
     int             m_iEnableCoreDump;
@@ -60,7 +59,6 @@ private:
     MainServerConfig()
         : m_sGroup("nobody")
         , m_sUser("nobody")
-        , m_sAutoIndexURI("/_autoindex/default.php")
         , m_iCrashGuard(2)
         , m_iEnableCoreDump(0)
         , m_iDisableLogRotate(0)
@@ -80,7 +78,6 @@ public:
     void setChroot(const char *pChroot)          {   m_sChroot = pChroot;        }
     void setGroup(const char *pGroup)            {   m_sGroup = pGroup;          }
     void setUser(const char *pUser)              {   m_sUser = pUser;            }
-    void setAutoIndexURI(const char *pAutoIndexURI) {   m_sAutoIndexURI = pAutoIndexURI;}
     void setEnableCoreDump(int iEnableCoreDump)     {  m_iEnableCoreDump = iEnableCoreDump; }
     void setDisableLogRotateAtStartup(int n)        {  m_iDisableLogRotate = n; }
     void setConfTestMode(int n)                  {   m_iConfTestMode = n;   }
@@ -95,7 +92,6 @@ public:
     int    getChrootlen()     const        {   return m_sChroot.len();         }
     const char *getGroup()         const   {   return m_sGroup.c_str();        }
     const char *getUser()          const   {   return m_sUser.c_str();         }
-    const char *getAutoIndexURI()  const   {   return m_sAutoIndexURI.c_str(); }
     int getEnableCoreDump()  const         {   return m_iEnableCoreDump;       }
     int getDisableLogRotateAtStartup() const  {   return m_iDisableLogRotate;  }
     StringList &getSuspendedVhosts()       {   return m_sSuspendedVhosts;      }

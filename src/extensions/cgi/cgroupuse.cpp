@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <pwd.h>
 #include <grp.h>
+#include <util/ni_fio.h>
 #include "cgroupuse.h"
 
 #if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
@@ -100,7 +101,7 @@ int CGroupUse::child_validate(pid_t pid)
     FILE *fd;
 
     snprintf(proc_file, sizeof(proc_file) - 1, "/proc/%d/cgroup", pid);
-    fd = fopen(proc_file, (char *)"r");
+    fd = nio_fopen_for_read(proc_file);
     if (!fd)
         return (int)CGroupConn::CERR_SYSTEM_ERROR;
 #define CUSE_LINE_LEN   256

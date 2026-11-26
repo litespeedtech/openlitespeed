@@ -18,7 +18,11 @@
 #ifdef RUN_TEST
 
 #include "xmlnodetest.h"
+#include <util/ni_fio.h>
 #include <util/xmlnode.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "unittest-cpp/UnitTest++.h"
 
@@ -38,6 +42,44 @@ TEST(XmlNodeTest_test)
     CHECK(pRoot != NULL);
 //     pRoot->xmlOutput(stdout, 0);
     delete pRoot;
+}
+
+TEST(XmlNodeTest_fifoReadDoesNotBlock)
+{
+    char testDir[] = "/tmp/ols-xml-fifo-XXXXXX";
+    if (mkdtemp(testDir) == NULL)
+    {
+        CHECK(false);
+        return;
+    }
+
+    char fifoPath[256];
+    snprintf(fifoPath, sizeof(fifoPath), "%s/config.xml", testDir);
+    if (mkfifo(fifoPath, 0600) != 0)
+    {
+        CHECK(false);
+        rmdir(testDir);
+        return;
+    }
+
+    FILE *fp = nio_fopen_for_read(fifoPath);
+    CHECK(fp != NULL);
+    if (fp != NULL)
+    {
+        int flags = fcntl(fileno(fp), F_GETFL, 0);
+        CHECK(flags != -1);
+        CHECK((flags & O_NONBLOCK) != 0);
+        fclose(fp);
+    }
+
+    char error[256];
+    XmlTreeBuilder builder;
+    XmlNode *pRoot = builder.parse(fifoPath, error, sizeof(error));
+    CHECK(pRoot == NULL);
+    delete pRoot;
+
+    unlink(fifoPath);
+    rmdir(testDir);
 }
 
 #endif

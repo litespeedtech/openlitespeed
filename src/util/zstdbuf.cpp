@@ -89,6 +89,22 @@ int ZstdBuf::getDefaultLevel()
 }
 
 
+void ZstdBuf::setEncoderParams()
+{
+    ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_compressionLevel, m_iLevel);
+    //Enable content size and checksum in the frame header, this
+    //matches the behavior of the reference `zstd` CLI tool and
+    //allows generic zstd-aware clients/proxies to validate the
+    //stream.
+    ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_checksumFlag, 1);
+    //RFC 9659 section 3: a zstd content coding must not need a window
+    //larger than 8 MB, which clients may refuse to decode. Levels above 19
+    //default to larger windows.
+    if (m_iLevel > 19)
+        ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_windowLog, 23);
+}
+
+
 int ZstdBuf::init(int type, int level)
 {
     if (type == COMPRESSOR_DECOMPRESS)
@@ -106,15 +122,7 @@ int ZstdBuf::init(int type, int level)
     {
         m_pEncoder = ZSTD_createCStream();
         if (m_pEncoder != NULL)
-        {
-            ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_compressionLevel,
-                                    m_iLevel);
-            //Enable content size and checksum in the frame header, this
-            //matches the behavior of the reference `zstd` CLI tool and
-            //allows generic zstd-aware clients/proxies to validate the
-            //stream.
-            ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_checksumFlag, 1);
-        }
+            setEncoderParams();
         return (m_pEncoder ? LS_OK : LS_FAIL);
     }
     else
@@ -264,8 +272,7 @@ int ZstdBuf::reset()
         else
             m_pEncoder = ZSTD_createCStream();
         if (m_pEncoder)
-            ZSTD_CCtx_setParameter(m_pEncoder, ZSTD_c_compressionLevel,
-                                    m_iLevel);
+            setEncoderParams();
         m_iLastRet = 0;
         return (m_pEncoder ? LS_OK : LS_FAIL);
     }

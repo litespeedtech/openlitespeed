@@ -14,7 +14,6 @@
 global $_gmsg;
 
 $_gmsg['menu_cloudimage'] = 'Cloud-Images';
-$_gmsg['menu_compilephp'] = 'Kompiliere LSPHP';
 $_gmsg['menu_dashboard'] = 'Übersicht';
 $_gmsg['menu_devgroup'] = 'Entwickler-Mailingliste';
 $_gmsg['menu_docs'] = 'Dokumentation';
@@ -760,6 +759,64 @@ $_gmsg['btn_toggle'] = 'Umschalten';
 $_gmsg['service_totalreq'] = 'Gesamtzahl der Anfragen';
 $_gmsg['service_waitq'] = 'WarteQ';
 $_gmsg['service_willrefresh'] = 'Die aktuelle Seite wird nach ein paar Sekunden aktualisiert...';
+$_gmsg['mail_howto_secure'] = 'Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
+
+    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
+    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
+    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
+    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
+
+Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
+$_gmsg['mail_failedlogin'] = '[Sicherheitshinweis] LiteSpeed ​​WebAdmin – Anmeldeversuch fehlgeschlagen';
+$_gmsg['mail_failedlogin_c'] = 'Ein kürzlicher Anmeldeversuch bei der LiteSpeed-Webadministrationskonsole ist fehlgeschlagen.
+
+Einzelheiten:
+
+    Server: %%host_ip%%
+    Datum/Uhrzeit: %%date%%
+    Benutzername: %%authUser%%
+    Benutzer-IP-Adresse: %%ip%%
+    URL: %%url%%
+
+Wenn die IP-Adresse des Benutzers unbekannt ist, sichern Sie sofort Ihre Admin-Konsole.Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
+
+    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
+    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
+    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
+    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
+
+Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
+$_gmsg['mail_blockcmd'] = '[Sicherheitshinweis] LiteSpeed ​​WebAdmin – Verdächtiger Befehlsversuch blockiert';
+$_gmsg['mail_blockcmd_c'] = 'In der LiteSpeed ​​WebAdmin-Konsole wurde ein verdächtiger Befehlseingabeversuch erkannt und blockiert.
+
+Einzelheiten:
+
+    Server: %%host_ip%%
+    Datum/Uhrzeit: %%date%%
+    Benutzername: %%authUser%%
+    IP-Adresse: %%ip%%
+
+Für externes App-Befehlsfeld:
+    Eingabebefehl versucht: %%cmd%%
+    Ablehnungsgrund: %%reason%%
+
+Der Versuch wurde automatisch abgelehnt – es wurden keine Änderungen an Ihrer Serverkonfiguration vorgenommen.
+
+Wenn dies nicht Sie oder ein autorisierter Benutzer waren, betrachten Sie dies als möglichen unbefugten Zugriffsversuch und sichern Sie Ihre WebAdmin-Konsole sofort.Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
+
+    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
+    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
+    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
+    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
+
+Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
+$_gmsg['note_delete_ref_extapp'] = 'Externe Anwendung %%name%% kann nicht gelöscht werden, da sie derzeit referenziert wird von:';
+$_gmsg['note_delete_ref_extapp_vhost_unscanned'] = 'Es wurden keine Referenzen auf Serverebene gefunden. Diese Prüfung durchsucht keine Konfigurationen virtueller Hosts; wenn ein virtueller Host diese externe Anwendung referenziert, kann das Löschen dazu führen, dass dieser virtuelle Host nicht mehr richtig funktioniert.';
+$_gmsg['note_delete_ref_script_handler_field'] = '%%owner%% Skript-Handler %%name%% %%field%%';
+$_gmsg['l_dynreqpersec'] = 'Dynamische Anfragen/Sekunde';
+$_gmsg['l_maxdynrespheadersize'] = 'Maximale Größe des dynamischen Antwortheaders (Byte)';
+$_gmsg['l_maxdynrespsize'] = 'Maximale Größe des dynamischen Antwortkörpers (Byte)';
+$_gmsg['menu_compilephp'] = 'Kompiliere LSPHP';
 $_gmsg['buildphp_addonmodules'] = 'Add-on-Module';
 $_gmsg['buildphp_binarylocnote'] = 'Wenn der Build-Prozess erfolgreich ist, wird die LSPHP-Binärdatei unter %%server_root%%fcgi-bin/ mit erstellt
 		Name %%binname%%, und ein symbolischer Link von lsphp%%phpver%% wird erstellt oder auf die neu erstellte Binärdatei aktualisiert.
@@ -822,63 +879,6 @@ $_gmsg['buildphp_stopduetoerr'] = 'Aufgrund eines Fehlers gestoppt. Bitte überp
 $_gmsg['buildphp_suhosin'] = '(General Hardening) unterstützt nur PHP 5';
 $_gmsg['buildphp_updatever'] = 'Wenn Sie eine hier nicht aufgeführte Version verwenden möchten, können Sie die Einstellungen manuell aktualisieren';
 $_gmsg['buildphp_useprevconf'] = 'Verwenden Sie die Konfiguration aus dem vorherigen Build';
-$_gmsg['mail_howto_secure'] = 'Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
-
-    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
-    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
-    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
-    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
-
-Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
-$_gmsg['mail_failedlogin'] = '[Sicherheitshinweis] LiteSpeed ​​WebAdmin – Anmeldeversuch fehlgeschlagen';
-$_gmsg['mail_failedlogin_c'] = 'Ein kürzlicher Anmeldeversuch bei der LiteSpeed-Webadministrationskonsole ist fehlgeschlagen.
-
-Einzelheiten:
-
-    Server: %%host_ip%%
-    Datum/Uhrzeit: %%date%%
-    Benutzername: %%authUser%%
-    Benutzer-IP-Adresse: %%ip%%
-    URL: %%url%%
-
-Wenn die IP-Adresse des Benutzers unbekannt ist, sichern Sie sofort Ihre Admin-Konsole.Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
-
-    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
-    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
-    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
-    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
-
-Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
-$_gmsg['mail_blockcmd'] = '[Sicherheitshinweis] LiteSpeed ​​WebAdmin – Verdächtiger Befehlsversuch blockiert';
-$_gmsg['mail_blockcmd_c'] = 'In der LiteSpeed ​​WebAdmin-Konsole wurde ein verdächtiger Befehlseingabeversuch erkannt und blockiert.
-
-Einzelheiten:
-
-    Server: %%host_ip%%
-    Datum/Uhrzeit: %%date%%
-    Benutzername: %%authUser%%
-    IP-Adresse: %%ip%%
-
-Für externes App-Befehlsfeld:
-    Eingabebefehl versucht: %%cmd%%
-    Ablehnungsgrund: %%reason%%
-
-Der Versuch wurde automatisch abgelehnt – es wurden keine Änderungen an Ihrer Serverkonfiguration vorgenommen.
-
-Wenn dies nicht Sie oder ein autorisierter Benutzer waren, betrachten Sie dies als möglichen unbefugten Zugriffsversuch und sichern Sie Ihre WebAdmin-Konsole sofort.Bitte befolgen Sie sofort diese empfohlenen Sicherheitsmaßnahmen:
-
-    1. Beschränken Sie den Zugriff auf vertrauenswürdige IPs über WebAdmin-Einstellungen -> Allgemein -> Zugriffskontrolle.
-    2. Ändern Sie den Standardport (7080) in einen nicht standardmäßigen.
-    3. Verwenden Sie ein sicheres, komplexes Passwort (mindestens 16 Zeichen empfohlen).
-    4. Aktivieren Sie HTTPS für die Admin-Konsole mit einem gültigen TLS-Zertifikat.
-
-Diese Schritte reduzieren das Risiko eines unbefugten Zugriffs erheblich.';
-$_gmsg['note_delete_ref_extapp'] = 'Externe Anwendung %%name%% kann nicht gelöscht werden, da sie derzeit referenziert wird von:';
-$_gmsg['note_delete_ref_extapp_vhost_unscanned'] = 'Es wurden keine Referenzen auf Serverebene gefunden. Diese Prüfung durchsucht keine Konfigurationen virtueller Hosts; wenn ein virtueller Host diese externe Anwendung referenziert, kann das Löschen dazu führen, dass dieser virtuelle Host nicht mehr richtig funktioniert.';
-$_gmsg['note_delete_ref_script_handler_field'] = '%%owner%% Skript-Handler %%name%% %%field%%';
-$_gmsg['l_dynreqpersec'] = 'Dynamische Anfragen/Sekunde';
-$_gmsg['l_maxdynrespheadersize'] = 'Maximale Größe des dynamischen Antwortheaders (Byte)';
-$_gmsg['l_maxdynrespsize'] = 'Maximale Größe des dynamischen Antwortkörpers (Byte)';
 $_gmsg['menu_usermanual'] = 'Benutzerhandbuch';
 $_gmsg['tab_mod'] = 'Module';
 $_gmsg['l_ctxmd'] = 'Modul-Handler-Kontext';

@@ -51,6 +51,106 @@ static inline void appendNbo4Bytes(char *pBuf, uint32_t val)
 }
 
 
+static uint32_t readNbo4Bytes(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+           | ((uint32_t)p[2] << 8) | p[3];
+}
+
+
+static bool isValidH2cSettings(const unsigned char *settings, int len)
+{
+    if (len == 0 || len % 6 != 0)
+        return false;
+    const unsigned char *end = settings + len;
+    for (; settings < end; settings += 6)
+    {
+        uint16_t id = ((uint16_t)settings[0] << 8) | settings[1];
+        uint32_t value = readNbo4Bytes(settings + 2);
+        switch (id)
+        {
+        case H2_SETTINGS_HEADER_TABLE_SIZE:
+            break;
+        case H2_SETTINGS_ENABLE_PUSH:
+            if (value > 1)
+                return false;
+            break;
+        case H2_SETTINGS_INITIAL_WINDOW_SIZE:
+            if (value > H2_FCW_MAX_SIZE)
+                return false;
+            break;
+        case H2_SETTINGS_MAX_FRAME_SIZE:
+            if (value < H2_DEFAULT_DATAFRAME_SIZE
+                || value > H2_MAX_DATAFRAM_SIZE)
+                return false;
+            break;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+
+int H2Connection::decodeH2cSettings(const char *encoded, int encodedLen,
+                                    AutoBuf &decoded)
+{
+    if (encoded == NULL || encodedLen <= 0
+        || encodedLen > ((H2_DEFAULT_DATAFRAME_SIZE + 2) / 3) * 4
+        || encodedLen % 4 == 1)
+        return LS_FAIL;
+
+    int decodedLen = encodedLen * 6 / 8;
+    if (decodedLen == 0 || decodedLen % 6 != 0)
+        return LS_FAIL;
+    decoded.clear();
+    if (decoded.guarantee(decodedLen) == -1)
+        return LS_FAIL;
+
+    uint32_t bits = 0;
+    int bitCount = 0;
+    char *output = decoded.end();
+    char *pOutput = output;
+    const char *end = encoded + encodedLen;
+    for (; encoded < end; ++encoded)
+    {
+        unsigned char ch = *encoded;
+        unsigned value;
+        if (ch >= 'A' && ch <= 'Z')
+            value = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z')
+            value = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9')
+            value = ch - '0' + 52;
+        else if (ch == '-')
+            value = 62;
+        else if (ch == '_')
+            value = 63;
+        else
+            return LS_FAIL;
+
+        bits = (bits << 6) | value;
+        bitCount += 6;
+        if (bitCount >= 8)
+        {
+            bitCount -= 8;
+            *pOutput++ = bits >> bitCount;
+            if (bitCount == 0)
+                bits = 0;
+            else
+                bits &= (1u << bitCount) - 1;
+        }
+    }
+    if (bitCount != 0 && bits != 0)
+        return LS_FAIL;
+    if (pOutput - output != decodedLen)
+        return LS_FAIL;
+    decoded.used(decodedLen);
+    return isValidH2cSettings((const unsigned char *)decoded.begin(),
+                              decoded.size()) ? LS_OK : LS_FAIL;
+}
+
+
 // TODO: compiler warning: unused function
 // static inline void append4Bytes(LoopBuf *pBuf, const char *val)
 // {
@@ -63,6 +163,9 @@ static inline void appendNbo4Bytes(char *pBuf, uint32_t val)
 
 H2Connection::H2Connection()
 {
+#ifdef RUN_TEST
+    m_testDecodedHeaderFlags = 0;
+#endif
 }
 
 
@@ -121,25 +224,51 @@ int H2Connection::onReadEx()
 int H2Connection::decodeHeaders(uint32_t id, unsigned char *pSrc, int length,
                                 unsigned char iHeaderFlag)
 {
-    H2Stream *pStream;
+#ifdef RUN_TEST
+    m_testDecodedHeaderFlags = iHeaderFlag;
+#endif
+    H2Stream *pStream = (H2Stream *)findStream(id);
+    bool isTrailer = pStream != NULL
+                     || (m_h2flag & H2_CONN_FLAG_TRAILER_HEADERS);
+    bool canReceiveTrailer = pStream && !pStream->isPeerShutdown()
+                             && pStream->getState() != HIOS_RESET
+                             && pStream->getState() != HIOS_DISCONNECTED;
+    UnpackedHeaders *headers = new UnpackedHeaders();
+    UpkdHdrBuilder builder(headers, false, NULL, 0, isTrailer);
+    unsigned char *bufEnd = pSrc + length;
+    int rc = decodeReqHdrData(getLogSession(), pSrc, bufEnd, &builder);
+    if (rc != LSXPACK_OK)
+    {
+        LS_DBG_L(log_s(), "decodeData() failure, return %d", rc);
+        if (rc < LSXPACK_OK)
+        {
+            doGoAway(H2_ERROR_COMPRESSION_ERROR);
+            return LS_FAIL;
+        }
+        return resetStream(id, NULL, H2_ERROR_PROTOCOL_ERROR);
+    }
+
+    if (isTrailer)
+    {
+        if (!canReceiveTrailer)
+            return resetStream(id, pStream, H2_ERROR_STREAM_CLOSED);
+        if (!(iHeaderFlag & H2_FLAG_END_STREAM))
+            return resetStream(id, pStream, H2_ERROR_PROTOCOL_ERROR);
+        if (pStream->onPeerShutdown() == LS_FAIL)
+            return resetStream(id, pStream, H2_ERROR_PROTOCOL_ERROR);
+        if (pStream->isWantRead())
+            pStream->onRead();
+        return 0;
+    }
+
     pStream = (H2Stream *)getNewStream(iHeaderFlag);
     if (!pStream)
     {
-        sendRstFrame(m_uiLastStreamId, H2_ERROR_PROTOCOL_ERROR);
-        return 0;
+        /* HPACK state is connection-wide, so the header block above must be
+         * decoded even when this stream cannot be admitted. */
+        return resetStream(id, NULL, H2_ERROR_REFUSED_STREAM);
     }
-    UnpackedHeaders *headers = new UnpackedHeaders();
-    UpkdHdrBuilder builder(headers, false);
-    unsigned char *bufEnd = pSrc + length;
-    int rc = decodeReqHdrData(pStream, pSrc, bufEnd, &builder);
-    if (rc == LSXPACK_OK)
-        pStream->setReqHeaders(builder.retrieveHeaders());
-    else
-    {
-        LS_DBG_L(log_s(), "decodeData() failure, return %d", rc);
-        doGoAway(H2_ERROR_COMPRESSION_ERROR);
-        return LS_FAIL;
-    }
+    pStream->setReqHeaders(builder.retrieveHeaders());
 
     // if ( log4cxx::Level::isEnabled( log4cxx::Level::DBG_HIGH ) )
     // {
@@ -169,10 +298,12 @@ int H2Connection::decodeHeaders(uint32_t id, unsigned char *pSrc, int length,
 }
 
 
-int H2Connection::decodeReqHdrData(H2Stream *stream, const unsigned char *pSrc,
-            const unsigned char *bufEnd, UpkdHdrBuilder *builder)
+int H2Connection::decodeReqHdrData(LogSession *logSession,
+            const unsigned char *pSrc, const unsigned char *bufEnd,
+            UpkdHdrBuilder *builder)
 {
     int rc;
+    int headerError = LSXPACK_OK;
     lsxpack_err_code lsxpack_rc;
     lsxpack_header_t *hdr = NULL;
     size_t mini_space = 0;
@@ -188,31 +319,44 @@ int H2Connection::decodeReqHdrData(H2Stream *stream, const unsigned char *pSrc,
             if (rc == LSHPACK_ERR_MORE_BUF)
             {
                 mini_space = hdr->val_len;
-                LS_DBG_L(stream, "HPACK decoder need more buffer: %zd.", mini_space);
+                LS_DBG_L(logSession, "HPACK decoder need more buffer: %zd.",
+                         mini_space);
                 continue;
             }
             return LS_FAIL;
         }
-        DUMP_LSXPACK(stream, hdr, "HPACK decode");
-        lsxpack_rc = builder->process(hdr);
-        if (lsxpack_rc != LSXPACK_OK)
-            return lsxpack_rc;
+        DUMP_LSXPACK(logSession, hdr, "HPACK decode");
+        if (headerError == LSXPACK_OK)
+        {
+            lsxpack_rc = builder->process(hdr);
+            if (lsxpack_rc != LSXPACK_OK)
+            {
+                headerError = lsxpack_rc;
+                builder->discardDecodedHeader(hdr);
+            }
+        }
+        else
+            builder->discardDecodedHeader(hdr);
         hdr = NULL;
     }
 
-    return builder->end();
+    return headerError == LSXPACK_OK ? builder->end() : headerError;
 }
 
 
 H2StreamBase *H2Connection::getNewStream(uint8_t ubH2_Flags)
 {
     H2Stream *pStream;
+    ClientInfo *pClientInfo = getStream()->getClientInfo();
     LS_DBG_H(log_s()->getLogger(),
-             "[%s-%u] getNewStream(), stream map size: %u, shutdown streams: %d, flag: %d",
+             "[%s-%u] getNewStream(), stream map size: %u, shutdown streams: "
+             "%d, reset streams: %d, flag: %d",
              log_s()->getLogId(), m_uiLastStreamId, m_mapStream.size(),
-             m_uiShutdownStreams, (int)ubH2_Flags);
+             m_uiShutdownStreams, m_uiPeerResetStreams, (int)ubH2_Flags);
 
-    if ((int)m_mapStream.size() - (int)m_uiShutdownStreams >= m_iServerMaxStreams)
+    if (getActiveStreamCount() >= m_iServerMaxStreams)
+        return NULL;
+    if (pClientInfo && pClientInfo->checkStreamLimit(1) == -1)
         return NULL;
 
 
@@ -232,7 +376,7 @@ H2StreamBase *H2Connection::getNewStream(uint8_t ubH2_Flags)
     pStream->setFlag(flag, 1);
     pStream->init(this, &m_priority);
     pStream->setConnInfo(getStream()->getConnInfo());
-    ClientInfo *pClientInfo = pStream->getClientInfo();
+    pClientInfo = pStream->getClientInfo();
     assert(pClientInfo);
     if (pClientInfo)
         pClientInfo->incH2Streams();
@@ -242,22 +386,41 @@ H2StreamBase *H2Connection::getNewStream(uint8_t ubH2_Flags)
 
 int H2Connection::h2cUpgrade(HioHandler *pSession, const char * pBuf, int size)
 {
-    if (pBuf)
+    if (pSession == NULL)
     {
-        m_bufInput.append(pBuf, size);
+        if (pBuf == NULL || size <= 0
+            || m_bufInput.append(pBuf, size) == -1)
+            return LS_FAIL;
         onInitConnected();
         return processInput();
     }
     else
     {
-        assert(pSession != NULL);
+        onInitConnected();
+        if (pBuf != NULL)
+        {
+            if (size <= 0 || m_bufInput.append(pBuf, size) == -1)
+                return LS_FAIL;
+            m_iCurrentFrameRemain = size;
+            H2FrameHeader settings(size, H2_FRAME_SETTINGS, 0, 0);
+            if (processSettingFrame(&settings, false) != LS_OK)
+                return LS_FAIL;
+            m_iCurrentFrameRemain = -H2_FRAME_HEADER_SIZE;
+        }
+        else if (size != 0)
+            return LS_FAIL;
+
         H2Stream *pStream;
         //pStream = new H2Stream();
         pStream = H2StreamPool::getH2Stream();
 
         pStream->set_key(1); //Through upgrade h2c, it is 1.
+        m_uiLastStreamId = 1;
+        ++m_uiStreams;
         m_mapStream.insert(pStream);
-        enum stream_flag flag = HIO_FLAG_FLOWCTRL | HIO_FLAG_WRITE_BUFFER;
+        enum stream_flag flag = (enum stream_flag)
+                (HIO_FLAG_FLOWCTRL | HIO_FLAG_WRITE_BUFFER
+                 | HIO_FLAG_PEER_SHUTDOWN | SS_FLAG_READ_EOS);
         flag = flag | (enum stream_flag)(getStream()->getFlag()
                         & (HIO_FLAG_ALTSVC_SENT | HIO_FLAG_FROM_LOCAL));
         pStream->setFlag(flag, 1);
@@ -267,9 +430,10 @@ int H2Connection::h2cUpgrade(HioHandler *pSession, const char * pBuf, int size)
         assert(pClientInfo);
         if (pClientInfo)
             pClientInfo->incH2Streams();
-        onInitConnected();
         guaranteeOutput(s_h2sUpgradeResponse, sizeof(s_h2sUpgradeResponse) - 1);
         sendSettingsFrame();
+        if (pBuf != NULL)
+            sendFrame0Bytes(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
         pStream->setFlag(HIO_FLAG_INIT_SESS, 0);
         pSession->attachStream(pStream);
         return pStream->onInitConnected();
@@ -282,8 +446,10 @@ void H2Connection::recycleStream(H2StreamBase *stream)
     if (m_current == stream)
         m_current = NULL;
 
+    discardStreamInput(stream);
     m_mapStream.erase(stream);
     stream->closeEx();
+    untrackPeerResetStream(stream);
     m_priQue[stream->getPriority()].remove(stream);
     if (((H2Stream *)stream)->getHandler())
         ((H2Stream *)stream)->getHandler()->recycle();
@@ -366,6 +532,9 @@ int H2Connection::onTimerEx()
 
 int H2Connection::doGoAway(H2ErrorCode status)
 {
+    if (m_h2flag & H2_CONN_FLAG_GOAWAY)
+        return 0;
+    set_h2flag(H2_CONN_FLAG_GOAWAY);
     LS_DBG_L(log_s(), "H2Connection::doGoAway(), status = %d ",
              status);
     releaseAllStream();
@@ -389,8 +558,11 @@ void H2Connection::disableHttp2ByIp()
 int H2Connection::encodeRespHeaders(H2Stream* stream, HttpRespHeaders* hdrs,
                                     unsigned char* buf, int maxSize)
 {
-    unsigned char *pCur = buf;
-    unsigned char *pBufEnd = pCur + maxSize;
+    int updateLen = appendHpackTableSizeUpdate(buf, buf + maxSize);
+    if (updateLen == LS_FAIL)
+        return LS_FAIL;
+    unsigned char *pCur = buf + updateLen;
+    unsigned char *pBufEnd = buf + maxSize;
 
     lsxpack_header_t *hdr;
 
@@ -400,7 +572,11 @@ int H2Connection::encodeRespHeaders(H2Stream* stream, HttpRespHeaders* hdrs,
         if (hdr->buf)
         {
             DUMP_LSXPACK(stream, hdr, "HPACK encode");
-            pCur = lshpack_enc_encode(&m_hpack_enc, pCur, pBufEnd, hdr);
+            unsigned char *pNext = lshpack_enc_encode(&m_hpack_enc, pCur,
+                                                       pBufEnd, hdr);
+            if (pNext == pCur)
+                return LS_FAIL;
+            pCur = pNext;
         }
     }
 
@@ -416,9 +592,22 @@ int H2Connection::sendRespHeaders(H2Stream *stream, HttpRespHeaders *hdrs,
     unsigned char achHdrBuf[16 + H2_TMP_HDR_BUFF_SIZE];
     int rc = encodeRespHeaders(stream, hdrs, &achHdrBuf[16], H2_TMP_HDR_BUFF_SIZE);
     if (rc < 0)
+    {
+        // Encoding may already have changed connection-wide HPACK state.
+        // Do not allow another response to reuse that state.
+        drop("response HPACK encoding failed");
         return LS_FAIL;
-    return sendHeaderContFrame(stream->getStreamID(), flag, H2_FRAME_HEADERS,
-                               (char *)&achHdrBuf[16], rc);
+    }
+    rc = sendHeaderContFrame(stream->getStreamID(), flag, H2_FRAME_HEADERS,
+                             (char *)&achHdrBuf[16], rc);
+    if (rc == LS_FAIL)
+    {
+        /* Encoding already advanced connection-wide HPACK state.  A peer
+         * cannot safely decode later responses if this block was not fully
+         * queued. */
+        drop("response HPACK output failed");
+    }
+    return rc;
 }
 
 
@@ -586,19 +775,10 @@ int H2Connection::verifyStreamId(uint32_t id)
 
     if (id <= m_uiLastStreamId)
     {
-        H2StreamBase *pStream = findStream(id);
-        if (pStream )
-        {
-            H2ErrorCode ret = H2_ERROR_PROTOCOL_ERROR;
-            if (pStream->isPeerShutdown())
-                ret = H2_ERROR_STREAM_CLOSED;
-            resetStream(id, pStream, ret);
-        }
-        LS_INFO(log_s(), "Protocol error, STREAM ID: %d is less the"
-                " previously received stream ID: %d, go away!",
-                id, m_uiLastStreamId);
-        return LS_FAIL;
+        set_h2flag(H2_CONN_FLAG_TRAILER_HEADERS);
+        return LS_OK;
     }
+    clr_h2flag(H2_CONN_FLAG_TRAILER_HEADERS);
     m_uiLastStreamId = id;
     return LS_OK;
 }

@@ -324,17 +324,7 @@ testCurrentStatus()
     fi
     
     echoG Checking server core file ...
-    ls -l /tmp/lshttpd/core*  >/dev/null 2>&1
-    if [ $? = 0 ] ; then
-        #Move the core file the bak_core and check together
-        if [ ! -e /tmp/lshttpd/bak_core/ ] ; then
-            mkdir /tmp/lshttpd/bak_core/ 
-        fi
-        mv /tmp/lshttpd/core* /tmp/lshttpd/bak_core/
-    fi
-    
-    
-    if [ -d /tmp/lshttpd/bak_core/ ] ; then
+    if [ -d /tmp/lshttpd/bak_core/ ] && [ ! -L /tmp/lshttpd/bak_core ]; then
     
         ls -l /tmp/lshttpd/bak_core/core* | grep core >/dev/null 2>&1
         if [ $? != 0 ] ; then
@@ -595,7 +585,7 @@ if [ -f ${LSWSHOME}/VERSION ] ; then
 fi
 
 stopService
-if [ -e /tmp/lshttpd/bak_core ] ; then
+if [ -d /tmp/lshttpd/bak_core ] && [ ! -L /tmp/lshttpd/bak_core ]; then
     mv /tmp/lshttpd/bak_core /tmp/lshttpdcore
 fi
 rm -rf /tmp/lshttpd/*

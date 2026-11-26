@@ -206,6 +206,11 @@ class WPInstallStorage
      *
      * @param string $dataFile
      *
+     * @since 1.17.13.0  Reports a malformed entry as corrupt
+     *     instead of ending in a fatal error. Below PHP 7.0, reports a
+     *     legacy (pre-v1.15) data file as an old version instead of
+     *     corrupt.
+     *
      * @return WPInstall[]
      *
      * @throws LSCMException  Thrown when data file is corrupt.
@@ -219,17 +224,40 @@ class WPInstallStorage
 
         if ( ($data = json_decode($content, true)) === null ) {
             /**
-             * Data file may be in the legacy serialized format (pre-v1.15).
-             *
-             * I-7: every cPanel-supported runtime is PHP 7+, so the previous
-             * PHP_VERSION < 7.0 LSCMException branch was dead code. Calling
-             * unserialize() with `'allowed_classes' => false` blocks object
-             * instantiation, which is the only gadget path of concern here.
+             * Legacy serialized format (pre-v1.15), always an array.
+             * `'allowed_classes' => false` keeps unserialize() from creating
+             * objects, the only gadget path of concern. PHP 5.6 rejects the
+             * option and a plain call would create them, so below 7.0 the
+             * format is refused as an old version (rescan).
              */
-            $data = unserialize($content, ['allowed_classes' => false]);
+            if ( strncmp($content, 'a:', 2) !== 0 ) {
+                $data = false;
+            }
+            elseif ( PHP_VERSION_ID < 70000 ) {
+                throw new LSCMException(
+                    "$dataFile - Legacy data file format cannot be read "
+                        . 'safely on PHP below 7.0.',
+                    self::ERR_VERSION_LOW
+                );
+            }
+            else {
+                $data = unserialize($content, ['allowed_classes' => false]);
+            }
         }
 
-        if ( $data === false || !is_array($data) || !isset($data['__VER__']) ) {
+        /**
+         * A non-scalar version would reach version_compare() and end in a
+         * TypeError, which init() does not catch.
+         */
+        if (
+                $data === false
+                ||
+                !is_array($data)
+                ||
+                !isset($data['__VER__'])
+                ||
+                !is_scalar($data['__VER__'])
+        ) {
             throw new LSCMException(
                 "$dataFile - Data is corrupt.",
                 self::ERR_CORRUPTED
@@ -248,6 +276,44 @@ class WPInstallStorage
         $wpInstalls = [];
 
         foreach ( $data as $utf8Path => $idata ) {
+            if ( is_array($idata) && isset($idata[WPInstall::FLD_STATUS])
+                    && is_string($idata[WPInstall::FLD_STATUS]) ) {
+                $status = trim($idata[WPInstall::FLD_STATUS]);
+                if ( preg_match('/\A[+-]?[0-9]+\z/', $status) ) {
+                    $negative = $status[0] === '-';
+                    $digits = ltrim(ltrim($status, '+-'), '0');
+                    $normalized = ($negative && $digits !== '' ? '-' : '')
+                        . ($digits === '' ? '0' : $digits);
+                    if ( (string) (int) $normalized === $normalized ) {
+                        $idata[WPInstall::FLD_STATUS] = (int) $normalized;
+                    }
+                }
+            }
+
+            /**
+             * Reject invalid URL fields and status values before they reach
+             * string decoding or bitmask operations. is_array() goes first:
+             * isset() on an object entry throws too.
+             */
+            if (
+                    !is_array($idata)
+                    ||
+                    (isset($idata[WPInstall::FLD_SITEURL])
+                        && !is_scalar($idata[WPInstall::FLD_SITEURL]))
+                    ||
+                    (isset($idata[WPInstall::FLD_SERVERNAME])
+                        && !is_scalar($idata[WPInstall::FLD_SERVERNAME]))
+                    ||
+                    (isset($idata[WPInstall::FLD_STATUS])
+                        && !is_int($idata[WPInstall::FLD_STATUS])
+                        && !is_bool($idata[WPInstall::FLD_STATUS]))
+            ) {
+                throw new LSCMException(
+                    "$dataFile - Data is corrupt.",
+                    self::ERR_CORRUPTED
+                );
+            }
+
             $path = Utf8::decode($utf8Path);
             $i    = new WPInstall($path);
 

@@ -39,10 +39,12 @@ typedef struct
     char      **m_env;
     char       *m_stderrPath;
     char       *m_cwdPath;
+    char       *m_pAppSock;      // LSNODE_SOCKET value (kept in env), or NULL
     int         m_fdReceived;
     char        m_bwrap;
     char        m_cgroup;
     char        m_ns;
+    char        m_appBindSock;   // LSNODE_BIND_SOCKET: app binds its own socket
 
 } lscgid_t;
 

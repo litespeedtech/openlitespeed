@@ -124,7 +124,7 @@ accessControl{
  
 extProcessor lsphp{
     type                            lsapi 
-    address                         uds:/%DEFAULT_TMP_DIR%/lsphp.sock 
+    address                         uds:/%SERVER_ROOT%/extapp-sock/lsphp.sock
     maxConns                        10 
     env                             PHP_LSAPI_CHILDREN=10
     env                             LSAPI_AVOID_FORK=200M

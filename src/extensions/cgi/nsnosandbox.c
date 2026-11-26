@@ -255,30 +255,16 @@ static int set_uid_gid(uid_t uid, gid_t gid)
     int rv;
 
     DEBUG_MESSAGE("set_uid_gid: %d/%d\n", uid, gid);
-    struct passwd *pw = getpwuid(uid);
     rv = setgid(gid);
     if (rv == -1)
     {
         ls_stderr("Cannot set gid for child: %s\n", strerror(errno));
         return -1;
     }
-    if (pw && (pw->pw_gid == gid))
+    if (rootcheck_set_account_groups(uid, gid) == -1)
     {
-        rv = initgroups(pw->pw_name, gid);
-        if (rv == -1)
-        {
-            ls_stderr("Cannot do initgroups: %s\n", strerror(errno));
-            return -1;
-        }
-    }
-    else
-    {
-        rv = setgroups(1, &gid);
-        if (rv == -1)
-        {
-            ls_stderr("Cannot do setgroups: %s\n", strerror(errno));
-            return -1;
-        }
+        ls_stderr("Cannot do setgroups: %s\n", strerror(errno));
+        return -1;
     }
     rv = setuid(uid);
     if (rv == -1)
@@ -1108,7 +1094,7 @@ int nsnosandbox_init()
         s_nosandbox_force_symlink = 1;
     }
     snprintf(filename, sizeof(filename), NOSANDBOX_CONF, pathname);
-    FILE *fh = fopen(filename, "r");
+    FILE *fh = ns_fopen_for_read(filename);
     int use_default = 0;
     if (!fh)
     {
@@ -1118,7 +1104,7 @@ int nsnosandbox_init()
         DEBUG_MESSAGE("Error reading hostexec file: %s: %s, ok to not be there\n", 
                       filename, strerror(errno));
         snprintf(filename, sizeof(filename), NOSANDBOX2_CONF, pathname);
-        fh = fopen(filename, "r");
+        fh = ns_fopen_for_read(filename);
         if (!fh)
         {
             if (errno == ENOENT && no_def1)

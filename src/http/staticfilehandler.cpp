@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include "staticfilehandler.h"
+#include "autoindex.h"
 
 #include <http/expiresctrl.h>
 #include <http/handlertype.h>
@@ -394,6 +395,8 @@ int StaticFileHandler::process(HttpSession *pSession,
 {
     int ret;
     HttpReq *pReq = pSession->getReq();
+    if (pReq->getContextState(NATIVE_AUTOINDEX))
+        return AutoIndex::process(pSession);
     HttpResp *pResp = pSession->getResp();
     struct stat &st = pReq->getFileStat();
     int code = pReq->getStatusCode();
@@ -731,6 +734,10 @@ static int buildRangeHeaders(HttpSession *pSession, HttpRange &range)
 
 static int sendMultipart(HttpSession *pSession, HttpRange &range)
 {
+    // HEAD cannot drain a range through flushBody(), so finish after headers.
+    if (pSession->isNoRespBody())
+        return pSession->endResponse(1);
+
     off_t iRemain;
     int  ret = 0;
     SendFileInfo *pData = pSession->getSendFileInfo();

@@ -27,7 +27,7 @@ struct DetachedPidInfo
     pid_t pid;
     unsigned start_time_diff;
     uint32_t bin_last_mod;
-    uint32_t reserved;
+    uint32_t reserved;      // app-bind: starts in a row that never bound
 
     DetachedPidInfo()
         : inode(0)

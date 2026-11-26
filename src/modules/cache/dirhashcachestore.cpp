@@ -200,11 +200,11 @@ CacheEntry *DirHashCacheStore::getCacheEntry(CacheHash &hash,
             pathLen = buildCacheLocation(achBuf, 4096, hash.getKey(),
                                          is_private);
 
-        fd = ::open(achBuf, O_RDONLY);
+        fd = ::open(achBuf, O_RDONLY | O_NONBLOCK);
         if (fd == -1)
         {
             lstrncpy(&achBuf[pathLen], ".S", sizeof(achBuf) - pathLen);
-            fd = ::open(achBuf, O_RDONLY);
+            fd = ::open(achBuf, O_RDONLY | O_NONBLOCK);
             achBuf[pathLen] = 0;
             if (fd == -1)
             {

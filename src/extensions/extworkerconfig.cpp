@@ -48,6 +48,7 @@ ExtWorkerConfig::ExtWorkerConfig(const char *pName)
     , m_iAltAddr(0)
     , m_iDaemonSuEXEC(0)
     , m_iDropCaps(0)
+    , m_iAppBindSocket(0)
     , m_uid(-1)
     , m_gid(-1)
     , m_pServerAddr(new GSockAddr())
@@ -72,6 +73,7 @@ ExtWorkerConfig::ExtWorkerConfig()
     , m_iAltAddr(0)
     , m_iDaemonSuEXEC(0)
     , m_iDropCaps(0)
+    , m_iAppBindSocket(0)
     , m_uid(-1)
     , m_gid(-1)
     , m_pServerAddr(new GSockAddr())
@@ -108,6 +110,7 @@ ExtWorkerConfig::ExtWorkerConfig(const ExtWorkerConfig &rhs)
     m_uid = rhs.m_uid;
     m_gid = rhs.m_gid;
     m_iDropCaps = rhs.m_iDropCaps;
+    m_iAppBindSocket = rhs.m_iAppBindSocket;
     if (m_iRefAddr)
         m_pServerAddr = rhs.m_pServerAddr;
     else

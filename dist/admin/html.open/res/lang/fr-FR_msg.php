@@ -14,7 +14,6 @@
 global $_gmsg;
 
 $_gmsg['menu_cloudimage'] = 'Images Cloud';
-$_gmsg['menu_compilephp'] = 'Compiler LSPHP';
 $_gmsg['menu_dashboard'] = 'Vue d’ensemble';
 $_gmsg['menu_devgroup'] = 'Liste de diffusion des développeurs';
 $_gmsg['menu_docs'] = 'Documentation';
@@ -760,68 +759,6 @@ $_gmsg['btn_toggle'] = 'Basculer';
 $_gmsg['service_totalreq'] = 'Requêtes totales';
 $_gmsg['service_waitq'] = 'File d\'attente (WaitQ)';
 $_gmsg['service_willrefresh'] = 'La page actuelle sera rafraîchie après quelques secondes...';
-$_gmsg['buildphp_addonmodules'] = 'Modules complémentaires';
-$_gmsg['buildphp_binarylocnote'] = 'Si le processus de compilation réussit, l\'exécutable LSPHP sera créé sous %%server_root%%fcgi-bin/ avec
-		le nom %%binname%%, et un lien symbolique de lsphp%%phpver%% sera créé ou mis à jour vers le nouvel exécutable compilé.
-		Si %%binname%% existe déjà, il sera renommé en %%binname%%.bak.';
-$_gmsg['buildphp_compilerflags'] = 'Options du compilateur';
-$_gmsg['buildphp_confparam'] = 'Paramètres de configuration';
-$_gmsg['buildphp_confsaved'] = 'Configuration sauvegardée avec succès. Vous pouvez la réutiliser pour la prochaine compilation.';
-$_gmsg['buildphp_detaillog'] = 'Journal détaillé';
-$_gmsg['buildphp_enableextnote'] = 'Pour activer l\'extension, veuillez vous assurer que ce qui suit est ajouté à
-				 votre fichier de configuration php.ini. De plus, vous devrez peut-être vérifier les détails du journal pour
-				 déterminer le répertoire où vos extensions sont installées et ajouter le répertoire au
-				 chemin des extensions dans votre fichier de configuration php.ini.';
-$_gmsg['buildphp_errchmod'] = 'Échec de chmod pour';
-$_gmsg['buildphp_errcreatescript'] = 'Échec de la création du script';
-$_gmsg['buildphp_errinprogress'] = 'Le lot actuel est en cours.';
-$_gmsg['buildphp_errnobash'] = 'Cet outil de compilation requiert l\'installation de bash (commande : pkg_add -r bash). Veuillez vous assurer que bash est disponible avant de passer à l\'étape suivante.';
-$_gmsg['buildphp_errquotes'] = 'Veuillez utiliser un guillemet simple pour remplacer les guillemets doubles';
-$_gmsg['buildphp_extrapathenv'] = 'Environnement PATH supplémentaire';
-$_gmsg['buildphp_failgenscript'] = 'Échec de la génération du script de compilation, veuillez d\'abord essayer de corriger l\'erreur manuellement.';
-$_gmsg['buildphp_failsaveconf'] = 'Échec de la sauvegarde de la configuration actuelle.';
-$_gmsg['buildphp_finishsuccess'] = 'Terminé avec succès.';
-$_gmsg['buildphp_installpathprefix'] = 'Préfixe du chemin d\'installation';
-$_gmsg['buildphp_loadconf'] = 'Charger la configuration';
-$_gmsg['buildphp_mailheader1'] = 'Patch d\'en-tête PHP Mail';
-$_gmsg['buildphp_mailheader2'] = 'Identifie la source du courrier';
-$_gmsg['buildphp_mainstatus'] = 'Statut principal';
-$_gmsg['buildphp_manualrunnotice'] = '<p>Pour des raisons de sécurité, veuillez vous connecter à votre serveur et exécuter le script pré-généré depuis le shell.
-	Vous pouvez suivre la progression à partir de cet écran.</p>
-	<p>Si la compilation se termine avec succès, mettez à jour php.ini si nécessaire. Pour appliquer les modifications, veuillez effectuer un redémarrage en douceur.</p>
-	<p>Si la compilation s\'arrête en raison d\'erreurs, des paquets requis peuvent être manquants. Après les avoir installés, relancez la même commande et cette page affichera le journal mis à jour. Pour plus d\'informations sur LSPHP, veuillez visiter la <a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">documentation LiteSpeed</a>.</p>
-	<p>Si vous vous connectez en tant que root, vous pouvez exécuter directement la commande : <br><code>%%manual_script%%</code></p>
-	<p>Si vous vous connectez en tant qu\'utilisateur avec la permission sudo, vous pouvez exécuter la commande avec sudo et entrer le mot de passe root lorsque vous y êtes invité.
-	<code>sudo %%manual_script%%</code></p>';
-$_gmsg['buildphp_nobrowserrefresh'] = 'Veuillez ne pas utiliser les boutons d\'actualisation, précédent et suivant du navigateur pendant la compilation de PHP.';
-$_gmsg['buildphp_introbadge'] = 'LSPHP';
-$_gmsg['buildphp_introinstallguide'] = 'Ouvrir le guide d\'installation';
-$_gmsg['buildphp_introlead'] = 'LSPHP est un PHP compilé avec le support LSAPI. C\'est le moteur d\'exécution PHP utilisé par LiteSpeed Web Server et OpenLiteSpeed pour servir efficacement les applications PHP.';
-$_gmsg['buildphp_intromanualbody'] = 'La compilation manuelle est principalement destinée aux plateformes spéciales, aux exigences de modules personnalisés ou aux environnements où un paquet de dépôt n\'est pas adapté.';
-$_gmsg['buildphp_intromanualitem1'] = 'Utilisez ce chemin lorsque vous avez besoin d\'une compilation source personnalisée.';
-$_gmsg['buildphp_intromanualitem2'] = 'Cet assistant aidera à préparer et à surveiller le processus de compilation source.';
-$_gmsg['buildphp_intromanualitem3'] = 'Il est destiné aux déploiements avancés ou aux cas particuliers.';
-$_gmsg['buildphp_intromanualtitle'] = 'Compilez depuis la source uniquement lorsque vous en avez besoin';
-$_gmsg['buildphp_intronotebody'] = 'Si vous savez déjà que vous avez besoin d\'une compilation source personnalisée, passez au flux de travail de compilation manuelle.';
-$_gmsg['buildphp_intronotetitle'] = 'Quand poursuivre avec cet outil';
-$_gmsg['buildphp_introrecommendedbody'] = 'Pour la plupart des déploiements, installez un paquet LSPHP précompilé à partir du dépôt LiteSpeed. C\'est le chemin recommandé pour une configuration facile et rapide.';
-$_gmsg['buildphp_introrecommendeditem1'] = 'Les paquets précompilés sont disponibles pour les distributions Linux courantes et plusieurs versions de PHP.';
-$_gmsg['buildphp_introrecommendeditem2'] = 'Vous pouvez installer uniquement la version et les extensions dont vous avez besoin.';
-$_gmsg['buildphp_introrecommendeditem3'] = 'C\'est le chemin recommandé pour la plupart des serveurs de production.';
-$_gmsg['buildphp_introrecommendedtitle'] = 'Recommandé pour la plupart des serveurs';
-$_gmsg['buildphp_introtitle'] = 'Servez PHP sur LiteSpeed avec LSPHP';
-$_gmsg['buildphp_phpver'] = 'Version PHP';
-$_gmsg['buildphp_restoredefault'] = 'Restaurer les valeurs par défaut';
-$_gmsg['buildphp_continuecompile'] = 'J\'ai besoin de compiler manuellement depuis la source';
-$_gmsg['buildphp_step0'] = 'Choisir le chemin d\'installation';
-$_gmsg['buildphp_step1'] = 'Sélectionner la version de PHP';
-$_gmsg['buildphp_step2'] = 'Choisir les options de compilation';
-$_gmsg['buildphp_step3'] = 'Télécharger le code source';
-$_gmsg['buildphp_step4'] = 'Exécuter et surveiller la compilation';
-$_gmsg['buildphp_stopduetoerr'] = 'Arrêté en raison d\'une erreur. Veuillez vérifier le journal et corriger le problème manuellement.';
-$_gmsg['buildphp_suhosin'] = '(Renforcement général) ne prend en charge que PHP 5';
-$_gmsg['buildphp_updatever'] = 'Si vous souhaitez utiliser une version qui n\'est pas listée ici, vous pouvez mettre à jour manuellement les paramètres dans ';
-$_gmsg['buildphp_useprevconf'] = 'Utiliser la configuration de la compilation précédente';
 $_gmsg['mail_howto_secure'] = '
 Veuillez suivre ces mesures de sécurité recommandées immédiatement :
 
@@ -889,6 +826,69 @@ $_gmsg['note_delete_ref_script_handler_field'] = '%%owner%% script handler %%nam
 $_gmsg['l_dynreqpersec'] = 'Requêtes dynamiques/seconde';
 $_gmsg['l_maxdynrespheadersize'] = 'Taille maximale de l\'en-tête de réponse dynamique (octets)';
 $_gmsg['l_maxdynrespsize'] = 'Taille maximale du corps de réponse dynamique (octets)';
+$_gmsg['menu_compilephp'] = 'Compiler LSPHP';
+$_gmsg['buildphp_addonmodules'] = 'Modules complémentaires';
+$_gmsg['buildphp_binarylocnote'] = 'Si le processus de compilation réussit, l\'exécutable LSPHP sera créé sous %%server_root%%fcgi-bin/ avec
+		le nom %%binname%%, et un lien symbolique de lsphp%%phpver%% sera créé ou mis à jour vers le nouvel exécutable compilé.
+		Si %%binname%% existe déjà, il sera renommé en %%binname%%.bak.';
+$_gmsg['buildphp_compilerflags'] = 'Options du compilateur';
+$_gmsg['buildphp_confparam'] = 'Paramètres de configuration';
+$_gmsg['buildphp_confsaved'] = 'Configuration sauvegardée avec succès. Vous pouvez la réutiliser pour la prochaine compilation.';
+$_gmsg['buildphp_detaillog'] = 'Journal détaillé';
+$_gmsg['buildphp_enableextnote'] = 'Pour activer l\'extension, veuillez vous assurer que ce qui suit est ajouté à
+				 votre fichier de configuration php.ini. De plus, vous devrez peut-être vérifier les détails du journal pour
+				 déterminer le répertoire où vos extensions sont installées et ajouter le répertoire au
+				 chemin des extensions dans votre fichier de configuration php.ini.';
+$_gmsg['buildphp_errchmod'] = 'Échec de chmod pour';
+$_gmsg['buildphp_errcreatescript'] = 'Échec de la création du script';
+$_gmsg['buildphp_errinprogress'] = 'Le lot actuel est en cours.';
+$_gmsg['buildphp_errnobash'] = 'Cet outil de compilation requiert l\'installation de bash (commande : pkg_add -r bash). Veuillez vous assurer que bash est disponible avant de passer à l\'étape suivante.';
+$_gmsg['buildphp_errquotes'] = 'Veuillez utiliser un guillemet simple pour remplacer les guillemets doubles';
+$_gmsg['buildphp_extrapathenv'] = 'Environnement PATH supplémentaire';
+$_gmsg['buildphp_failgenscript'] = 'Échec de la génération du script de compilation, veuillez d\'abord essayer de corriger l\'erreur manuellement.';
+$_gmsg['buildphp_failsaveconf'] = 'Échec de la sauvegarde de la configuration actuelle.';
+$_gmsg['buildphp_finishsuccess'] = 'Terminé avec succès.';
+$_gmsg['buildphp_installpathprefix'] = 'Préfixe du chemin d\'installation';
+$_gmsg['buildphp_loadconf'] = 'Charger la configuration';
+$_gmsg['buildphp_mailheader1'] = 'Patch d\'en-tête PHP Mail';
+$_gmsg['buildphp_mailheader2'] = 'Identifie la source du courrier';
+$_gmsg['buildphp_mainstatus'] = 'Statut principal';
+$_gmsg['buildphp_manualrunnotice'] = '<p>Pour des raisons de sécurité, veuillez vous connecter à votre serveur et exécuter le script pré-généré depuis le shell.
+	Vous pouvez suivre la progression à partir de cet écran.</p>
+	<p>Si la compilation se termine avec succès, mettez à jour php.ini si nécessaire. Pour appliquer les modifications, veuillez effectuer un redémarrage en douceur.</p>
+	<p>Si la compilation s\'arrête en raison d\'erreurs, des paquets requis peuvent être manquants. Après les avoir installés, relancez la même commande et cette page affichera le journal mis à jour. Pour plus d\'informations sur LSPHP, veuillez visiter la <a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">documentation LiteSpeed</a>.</p>
+	<p>Si vous vous connectez en tant que root, vous pouvez exécuter directement la commande : <br><code>%%manual_script%%</code></p>
+	<p>Si vous vous connectez en tant qu\'utilisateur avec la permission sudo, vous pouvez exécuter la commande avec sudo et entrer le mot de passe root lorsque vous y êtes invité.
+	<code>sudo %%manual_script%%</code></p>';
+$_gmsg['buildphp_nobrowserrefresh'] = 'Veuillez ne pas utiliser les boutons d\'actualisation, précédent et suivant du navigateur pendant la compilation de PHP.';
+$_gmsg['buildphp_introbadge'] = 'LSPHP';
+$_gmsg['buildphp_introinstallguide'] = 'Ouvrir le guide d\'installation';
+$_gmsg['buildphp_introlead'] = 'LSPHP est un PHP compilé avec le support LSAPI. C\'est le moteur d\'exécution PHP utilisé par LiteSpeed Web Server et OpenLiteSpeed pour servir efficacement les applications PHP.';
+$_gmsg['buildphp_intromanualbody'] = 'La compilation manuelle est principalement destinée aux plateformes spéciales, aux exigences de modules personnalisés ou aux environnements où un paquet de dépôt n\'est pas adapté.';
+$_gmsg['buildphp_intromanualitem1'] = 'Utilisez ce chemin lorsque vous avez besoin d\'une compilation source personnalisée.';
+$_gmsg['buildphp_intromanualitem2'] = 'Cet assistant aidera à préparer et à surveiller le processus de compilation source.';
+$_gmsg['buildphp_intromanualitem3'] = 'Il est destiné aux déploiements avancés ou aux cas particuliers.';
+$_gmsg['buildphp_intromanualtitle'] = 'Compilez depuis la source uniquement lorsque vous en avez besoin';
+$_gmsg['buildphp_intronotebody'] = 'Si vous savez déjà que vous avez besoin d\'une compilation source personnalisée, passez au flux de travail de compilation manuelle.';
+$_gmsg['buildphp_intronotetitle'] = 'Quand poursuivre avec cet outil';
+$_gmsg['buildphp_introrecommendedbody'] = 'Pour la plupart des déploiements, installez un paquet LSPHP précompilé à partir du dépôt LiteSpeed. C\'est le chemin recommandé pour une configuration facile et rapide.';
+$_gmsg['buildphp_introrecommendeditem1'] = 'Les paquets précompilés sont disponibles pour les distributions Linux courantes et plusieurs versions de PHP.';
+$_gmsg['buildphp_introrecommendeditem2'] = 'Vous pouvez installer uniquement la version et les extensions dont vous avez besoin.';
+$_gmsg['buildphp_introrecommendeditem3'] = 'C\'est le chemin recommandé pour la plupart des serveurs de production.';
+$_gmsg['buildphp_introrecommendedtitle'] = 'Recommandé pour la plupart des serveurs';
+$_gmsg['buildphp_introtitle'] = 'Servez PHP sur LiteSpeed avec LSPHP';
+$_gmsg['buildphp_phpver'] = 'Version PHP';
+$_gmsg['buildphp_restoredefault'] = 'Restaurer les valeurs par défaut';
+$_gmsg['buildphp_continuecompile'] = 'J\'ai besoin de compiler manuellement depuis la source';
+$_gmsg['buildphp_step0'] = 'Choisir le chemin d\'installation';
+$_gmsg['buildphp_step1'] = 'Sélectionner la version de PHP';
+$_gmsg['buildphp_step2'] = 'Choisir les options de compilation';
+$_gmsg['buildphp_step3'] = 'Télécharger le code source';
+$_gmsg['buildphp_step4'] = 'Exécuter et surveiller la compilation';
+$_gmsg['buildphp_stopduetoerr'] = 'Arrêté en raison d\'une erreur. Veuillez vérifier le journal et corriger le problème manuellement.';
+$_gmsg['buildphp_suhosin'] = '(Renforcement général) ne prend en charge que PHP 5';
+$_gmsg['buildphp_updatever'] = 'Si vous souhaitez utiliser une version qui n\'est pas listée ici, vous pouvez mettre à jour manuellement les paramètres dans ';
+$_gmsg['buildphp_useprevconf'] = 'Utiliser la configuration de la compilation précédente';
 $_gmsg['menu_usermanual'] = 'Manuel d\'utilisation';
 $_gmsg['tab_mod'] = 'Modules';
 $_gmsg['l_ctxmd'] = 'Contexte de gestionnaire de module';

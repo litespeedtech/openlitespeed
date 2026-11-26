@@ -41,6 +41,7 @@ var PPID_ENV = 'LSNODE_GUARD_PPID';
 var PARENT_CHECK_INTERVAL = 1000;
 var LISTEN_SOCKET_CHECK_INTERVAL = 1000;
 var FORCE_KILL_DELAY = 3000;
+var IDLE_CHECK_INTERVAL = 1000;
 var children = [];
 var terminating = false;
 var signalHandlers = null;
@@ -537,6 +538,174 @@ function watchListeningSocket(path, boundSelf) {
 }
 
 
+function getMaxIdleSecs() {
+    // The web server passes the application's max idle time as
+    // LSAPI_PGRP_MAX_IDLE (detached mode: the whole application, which is
+    // this process), a hand-made configuration may only set LSAPI_MAX_IDLE.
+    // Unset, not positive or INT_MAX ("never") disables the idle exit.
+    var names = ['LSAPI_PGRP_MAX_IDLE', 'LSAPI_MAX_IDLE'];
+    for (var i = 0; i < names.length; i++) {
+        var value = process.env[names[i]];
+        if (value === undefined || value === '') {
+            continue;
+        }
+        var secs = parseInt(value, 10);
+        return (secs > 0 && secs < 2147483647) ? secs : 0;
+    }
+    return 0;
+}
+
+
+function watchIdle(server) {
+    // Exit once nothing has used the application for its max idle time; the
+    // web server starts it again on the next request.  Busy means a request
+    // whose response has not finished or an upgraded connection still open;
+    // either one sets the time the idle period counts from, when it starts
+    // and when it ends.
+    var maxIdleSecs = getMaxIdleSecs();
+    if (!maxIdleSecs) {
+        return;
+    }
+    var active = 0;
+    var lastActive = Date.now();
+    function track(emitter, events) {
+        var done = false;
+        active++;
+        lastActive = Date.now();
+        function end() {
+            if (!done) {
+                done = true;
+                active--;
+                lastActive = Date.now();
+            }
+        }
+        for (var i = 0; i < events.length; i++) {
+            emitter.once(events[i], end);
+        }
+    }
+    // Watch through emit(), which runs ahead of every listener: one may
+    // finish the response before a listener added after it would see it
+    // start.  A request can arrive as 'checkContinue' or 'checkExpectation'
+    // instead of 'request' when the application handles those, and a handler
+    // may pass it on as 'request' later; each response is counted once.  An
+    // upgraded connection (WebSocket) is busy until it closes; a listener of
+    // our own for 'upgrade' would make the server hand over upgrade requests
+    // the application expects as normal ones.  Plain connections are not
+    // counted, Bun reports them only with their first request and never
+    // their close.
+    var tracked = new WeakSet();
+    var emit = server.emit;
+    server.emit = function(name, req, resOrSocket) {
+        if ((name === 'request' || name === 'checkContinue' ||
+             name === 'checkExpectation' || name === 'upgrade') &&
+            resOrSocket && typeof resOrSocket.once === 'function' &&
+            !tracked.has(resOrSocket)) {
+            tracked.add(resOrSocket);
+            track(resOrSocket,
+                  name === 'upgrade' ? ['close'] : ['finish', 'close']);
+        }
+        return emit.apply(this, arguments);
+    };
+    var timer = setInterval(function() {
+        if (active > 0 || terminating ||
+            Date.now() - lastActive < maxIdleSecs * 1000) {
+            return;
+        }
+        clearInterval(timer);
+        console.error('lsnode: no request in ' + maxIdleSecs +
+                      ' seconds, exit.');
+        terminateSelf();
+    }, IDLE_CHECK_INTERVAL);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+}
+
+
+/*
+ * Bun ignores fs.closeSync() on fds 0-2, so closing fd 1 and opening the log
+ * does not put the log on fd 1: it opens on a higher fd and stdout stays the
+ * descriptor this process was started with, the lscgid connection, which is
+ * closed on the other end.  Bun's console.log() writes to fd 1 directly, the
+ * output fails with EPIPE and is kept in memory to be retried.
+ *
+ * Move the log onto fd 1 with dup2() through bun:ffi.  If that is not
+ * available, route console.log/info/debug and process.stdout.write to the log
+ * instead; anything else writing to fd 1 still goes nowhere.
+ */
+function bunLibcNames() {
+    switch (process.platform) {
+    case 'darwin':
+        return ['libSystem.B.dylib'];
+    case 'freebsd':
+        return ['libc.so.7'];
+    default:
+        var arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch]
+                   || process.arch;
+        return ['libc.so.6', 'libc.musl-' + arch + '.so.1', 'libc.so'];
+    }
+}
+
+function bunDup2(oldFd, newFd) {
+    var ffi;
+    try {
+        ffi = require('bun:ffi');
+    } catch (e) {
+        return false;
+    }
+    var names = bunLibcNames();
+    for (var i = 0; i < names.length; ++i) {
+        var lib;
+        try {
+            lib = ffi.dlopen(names[i], {
+                dup2: { args: [ffi.FFIType.i32, ffi.FFIType.i32],
+                        returns: ffi.FFIType.i32 }
+            });
+        } catch (e) {
+            continue;
+        }
+        try {
+            return lib.symbols.dup2(oldFd, newFd) === newFd;
+        } finally {
+            lib.close();
+        }
+    }
+    return false;
+}
+
+function redirectBunStdout(consoleLog) {
+    var fd;
+    try {
+        fd = fs.openSync(consoleLog, "a");
+    } catch (e) {
+        fd = fs.openSync('/dev/null', "a");
+    }
+    if (fd === 1)
+        return;
+    if (bunDup2(fd, 1)) {
+        fs.closeSync(fd);
+        return;
+    }
+    var write = function(chunk, encoding, callback) {
+        if (typeof encoding === 'function') {
+            callback = encoding;
+            encoding = undefined;
+        }
+        try {
+            fs.writeSync(fd, typeof chunk === 'string'
+                             ? Buffer.from(chunk, encoding) : chunk);
+        } catch (e) {}
+        if (callback)
+            process.nextTick(callback);
+        return true;
+    };
+    var log = function() {
+        write(util.format.apply(util, arguments) + '\n');
+    };
+    process.stdout.write = write;
+    console.log = console.info = console.debug = log;
+}
+
 function startApplication() {
     var appRoot = process.env.LSNODE_ROOT || process.cwd();
     var startupFile = process.env.LSNODE_STARTUP_FILE || 'app.js';
@@ -560,13 +729,17 @@ function startApplication() {
     process.title = 'lsnode:' + appRoot;
 
     var consoleLog = process.env.LSNODE_CONSOLE_LOG || '/dev/null';
-    fs.closeSync(1);
-    try {
-        fs.openSync(consoleLog, "a");
-    } catch(e) {
-        fs.openSync('/dev/null', "a");
+    if (process.versions.bun) {
+        redirectBunStdout(consoleLog);
+    } else {
+        fs.closeSync(1);
+        try {
+            fs.openSync(consoleLog, "a");
+        } catch(e) {
+            fs.openSync('/dev/null', "a");
+        }
     }
-    
+
     http.Server.prototype.realListen = http.Server.prototype.listen;
     http.Server.prototype.listen = customListen;
     http.Server.prototype.address = lsnode_address;
@@ -633,6 +806,7 @@ function customListen(port) {
     if (arguments.length > 1 && typeof(arguments[arguments.length - 1]) == 'function') {
         callback = arguments[arguments.length - 1];
     }
+    watchIdle(server);
     server.once('error', onListenError);
     var lsBindMask;
     var lsBindPath = process.env.LSNODE_BIND_SOCKET

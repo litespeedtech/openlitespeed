@@ -236,7 +236,7 @@ public:
     {
         int index = real_code % 100;
         int offset = real_code / 100;
-        if ((offset < 6)
+        if ((offset >= 1 && offset < 6)
             && (index < s_codeToIndex[offset + 1] - s_codeToIndex[offset]))
             return s_codeToIndex[offset] + index;
         else

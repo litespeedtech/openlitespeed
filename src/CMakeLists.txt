@@ -39,6 +39,8 @@ SET(unittest_STAT_SRCS
    ../test/extensions/cgidauthtest.cpp
    ../test/extensions/rootchecktest.cpp
    ../test/extensions/extworkerconfigtest.cpp
+   ../test/extensions/extconntest.cpp
+   ../test/extensions/proxyconntest.cpp
    ../test/h2/unpackedheaderstest.cpp
    ../test/http/expirestest.cpp
    ../test/http/rewritetest.cpp
@@ -50,10 +52,12 @@ SET(unittest_STAT_SRCS
    ../test/http/httpmimetest.cpp
    ../test/http/multipartbodyguardtest.cpp
    ../test/http/httpcgitooltest.cpp
+   ../test/http/staticfilecachedatatest.cpp
    ../test/http/chunkostest.cpp
    ../test/http/chunkistest.cpp
    ../test/http/httplistenerstest.cpp
    ../test/http/httpvhostlisttest.cpp
+   ../test/http/autoindextest.cpp
    ../test/http/httpreqtest.cpp
    ../test/http/httpreqheaderstest.cpp
    ../test/http/httpbuftest.cpp

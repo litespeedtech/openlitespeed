@@ -188,7 +188,6 @@ private:
 
     AutoStr2            m_sName;
     AutoStr2            m_sAdminEmails;
-    AutoStr2            m_sAutoIndexURI;
     AutoStr2            m_sChroot;
     AutoStr             m_sNSConf2;
     int                 m_acme;
@@ -451,11 +450,6 @@ public:
 
     void updateUGid(const char *pLogId, const char *pPath, int is_uid_set);
 
-    const AutoStr2 *getAutoIndexURI() const
-    {   return &m_sAutoIndexURI;    }
-
-    void setAutoIndexURI(const char *pURI)
-    {   m_sAutoIndexURI.setStr(pURI);     }
 
     HttpContext *addContext(const char *pUri, int type,
                             const char *pLocation, const char *pHandler, int allowBrowse);
@@ -517,8 +511,6 @@ public:
                                const char *pHandler, int allowBrowse);
     const XmlNode *configIndex(const XmlNode *pVhConfNode,
                                const StringList *pStrList);
-    int configIndexFile(const XmlNode *pVhConfNode,
-                        const StringList *pStrList, const char *strIndexURI);
     int configAwstats(const char *vhDomain, int vhAliasesLen,
                       const XmlNode *pNode);
 

@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include <util/semaphore.h>
+#include <util/ni_fio.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -24,7 +25,7 @@ Semaphore::Semaphore(const char *pszPath, int projId)
     int iSemId;
     FILE *fp;
     assert(pszPath != NULL);
-    if ((fp = fopen(pszPath, "r")) == NULL)
+    if ((fp = nio_fopen_for_read(pszPath)) == NULL)
         fp = fopen(pszPath, "w+");
     if (fp)
     {

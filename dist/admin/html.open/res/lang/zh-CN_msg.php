@@ -14,7 +14,6 @@
 global $_gmsg;
 
 $_gmsg['menu_cloudimage'] = '云镜像';
-$_gmsg['menu_compilephp'] = '编译LSPHP';
 $_gmsg['menu_dashboard'] = '概览';
 $_gmsg['menu_devgroup'] = '开发者邮件列表';
 $_gmsg['menu_docs'] = '文档';
@@ -760,66 +759,6 @@ $_gmsg['btn_toggle'] = '切换';
 $_gmsg['service_totalreq'] = '总请求数';
 $_gmsg['service_waitq'] = '等待队列';
 $_gmsg['service_willrefresh'] = '该页面将在几秒钟后刷新...';
-$_gmsg['buildphp_addonmodules'] = '附加模块';
-$_gmsg['buildphp_binarylocnote'] = '如果编译执行成功，LSPHP 二进制将在%%server_root%%fcgi-bin/下以
-		%%binname%%为名创建，并且符号链接lsphp%%phpver%%会被创建或更新为最新编译的PHP二进制。
-		如果%%binname%%已经存在，他将被重命名为%%binname%%.bak。';
-$_gmsg['buildphp_compilerflags'] = '编译器标志';
-$_gmsg['buildphp_confparam'] = '配置参数';
-$_gmsg['buildphp_confsaved'] = '配置保存成功。下次编译时可重新载入。';
-$_gmsg['buildphp_detaillog'] = '详细日志';
-$_gmsg['buildphp_enableextnote'] = '如要开启扩展，请确认以下内容已添加至php.ini配置文件中。
-									另外，你需要检查日志详细信息来确认扩展安装的目录并且将该目录路径添加至你的php.ini配置文件中。';
-$_gmsg['buildphp_errchmod'] = 'chmod 失败：';
-$_gmsg['buildphp_errcreatescript'] = '创建脚本失败';
-$_gmsg['buildphp_errinprogress'] = '当前批处理正在运行。';
-$_gmsg['buildphp_errnobash'] = '这个编译工具需要安装bash（命令：pkg_add -r bash）。请在进行下一步前确认bash可用。';
-$_gmsg['buildphp_errquotes'] = '请使用单引号替换双引号';
-$_gmsg['buildphp_extrapathenv'] = '额外的PATH环境变量';
-$_gmsg['buildphp_failgenscript'] = '生成构建脚本失败，请先手动修复错误。';
-$_gmsg['buildphp_failsaveconf'] = '保存当前配置失败。';
-$_gmsg['buildphp_finishsuccess'] = '成功完成。';
-$_gmsg['buildphp_installpathprefix'] = '安装路径前缀';
-$_gmsg['buildphp_loadconf'] = '加载配置';
-$_gmsg['buildphp_mailheader1'] = 'PHP 邮件头部补丁';
-$_gmsg['buildphp_mailheader2'] = '识别邮件来源';
-$_gmsg['buildphp_mainstatus'] = '主要状态';
-$_gmsg['buildphp_manualrunnotice'] = '<p>出于安全原因，请登录到您的服务器并从shell运行预生成的脚本。
-	您可以从此屏幕监控进度。</p>
-	<p>如果构建成功完成，请根据需要更新php.ini。要应用更改，请执行平滑重启。</p>
-	<p>如果构建由于错误停止，可能缺少必需的软件包。安装它们后，重新运行相同命令，此页面将显示更新的日志。有关LSPHP的更多信息，请访问 <a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">LiteSpeed文档</a>。</p>
-	<p>如果您以root身份登录，可以直接运行命令：<br><code>%%manual_script%%</code></p>
-	<p>如果您以具有sudo权限的用户身份登录，可以使用sudo运行命令，并在提示时输入root密码。
-	<code>sudo %%manual_script%%</code></p>';
-$_gmsg['buildphp_nobrowserrefresh'] = '在构建PHP时，请勿使用浏览器的刷新、后退和前进按钮。';
-$_gmsg['buildphp_introbadge'] = 'LSPHP';
-$_gmsg['buildphp_introinstallguide'] = '打开安装指南';
-$_gmsg['buildphp_introlead'] = 'LSPHP是带有LSAPI支持构建的PHP。它是LiteSpeed Web Server和OpenLiteSpeed用来高效运行PHP应用的PHP运行时。';
-$_gmsg['buildphp_intromanualbody'] = '手动编译主要适用于特殊平台、自定义模块需求，或不适合使用仓库软件包的环境。';
-$_gmsg['buildphp_intromanualitem1'] = '当你需要自定义源码构建时，使用这一路径。';
-$_gmsg['buildphp_intromanualitem2'] = '此向导可帮助你准备并监控源码编译过程。';
-$_gmsg['buildphp_intromanualitem3'] = '它适用于高级或特殊场景部署。';
-$_gmsg['buildphp_intromanualtitle'] = '仅在需要时从源码编译';
-$_gmsg['buildphp_intronotebody'] = '如果你已经确定需要自定义源码构建，请继续进入手动编译流程。';
-$_gmsg['buildphp_intronotetitle'] = '何时继续使用此工具';
-$_gmsg['buildphp_introrecommendedbody'] = '对于大多数部署，请直接从LiteSpeed Repository安装预编译的LSPHP软件包。这是最简单、最快捷的推荐方式。';
-$_gmsg['buildphp_introrecommendeditem1'] = '常见Linux发行版和多个PHP版本都提供预编译软件包。';
-$_gmsg['buildphp_introrecommendeditem2'] = '你可以从仓库安装所需的版本和扩展。';
-$_gmsg['buildphp_introrecommendeditem3'] = '这是大多数生产服务器的推荐方式。';
-$_gmsg['buildphp_introrecommendedtitle'] = '推荐给大多数服务器';
-$_gmsg['buildphp_introtitle'] = '在LiteSpeed上运行PHP，请使用LSPHP';
-$_gmsg['buildphp_phpver'] = 'PHP版本';
-$_gmsg['buildphp_restoredefault'] = '恢复默认设置';
-$_gmsg['buildphp_continuecompile'] = '我需要从源代码手动编译';
-$_gmsg['buildphp_step0'] = '选择安装方式';
-$_gmsg['buildphp_step1'] = '选择PHP版本';
-$_gmsg['buildphp_step2'] = '选择编译选项';
-$_gmsg['buildphp_step3'] = '下载源代码';
-$_gmsg['buildphp_step4'] = '运行并监控编译';
-$_gmsg['buildphp_stopduetoerr'] = '由于错误停止。请检查日志并手动修复。';
-$_gmsg['buildphp_suhosin'] = '（General Hardening）仅支持PHP 5';
-$_gmsg['buildphp_updatever'] = '如果要使用此处未列出的版本，可以手动更新以下设置文件 ';
-$_gmsg['buildphp_useprevconf'] = '使用上一次编译的配置文件';
 $_gmsg['mail_howto_secure'] = '
 请立即采取以下安全措施：
 
@@ -887,6 +826,67 @@ $_gmsg['note_delete_ref_script_handler_field'] = '%%owner%% 脚本处理程序 %
 $_gmsg['l_dynreqpersec'] = '动态请求数/秒';
 $_gmsg['l_maxdynrespheadersize'] = '动态回应报头最大大小（字节）';
 $_gmsg['l_maxdynrespsize'] = '动态回应主内容最大大小（字节）';
+$_gmsg['menu_compilephp'] = '编译LSPHP';
+$_gmsg['buildphp_addonmodules'] = '附加模块';
+$_gmsg['buildphp_binarylocnote'] = '如果编译执行成功，LSPHP 二进制将在%%server_root%%fcgi-bin/下以
+		%%binname%%为名创建，并且符号链接lsphp%%phpver%%会被创建或更新为最新编译的PHP二进制。
+		如果%%binname%%已经存在，他将被重命名为%%binname%%.bak。';
+$_gmsg['buildphp_compilerflags'] = '编译器标志';
+$_gmsg['buildphp_confparam'] = '配置参数';
+$_gmsg['buildphp_confsaved'] = '配置保存成功。下次编译时可重新载入。';
+$_gmsg['buildphp_detaillog'] = '详细日志';
+$_gmsg['buildphp_enableextnote'] = '如要开启扩展，请确认以下内容已添加至php.ini配置文件中。
+									另外，你需要检查日志详细信息来确认扩展安装的目录并且将该目录路径添加至你的php.ini配置文件中。';
+$_gmsg['buildphp_errchmod'] = 'chmod 失败：';
+$_gmsg['buildphp_errcreatescript'] = '创建脚本失败';
+$_gmsg['buildphp_errinprogress'] = '当前批处理正在运行。';
+$_gmsg['buildphp_errnobash'] = '这个编译工具需要安装bash（命令：pkg_add -r bash）。请在进行下一步前确认bash可用。';
+$_gmsg['buildphp_errquotes'] = '请使用单引号替换双引号';
+$_gmsg['buildphp_extrapathenv'] = '额外的PATH环境变量';
+$_gmsg['buildphp_failgenscript'] = '生成构建脚本失败，请先手动修复错误。';
+$_gmsg['buildphp_failsaveconf'] = '保存当前配置失败。';
+$_gmsg['buildphp_finishsuccess'] = '成功完成。';
+$_gmsg['buildphp_installpathprefix'] = '安装路径前缀';
+$_gmsg['buildphp_loadconf'] = '加载配置';
+$_gmsg['buildphp_mailheader1'] = 'PHP 邮件头部补丁';
+$_gmsg['buildphp_mailheader2'] = '识别邮件来源';
+$_gmsg['buildphp_mainstatus'] = '主要状态';
+$_gmsg['buildphp_manualrunnotice'] = '<p>出于安全原因，请登录到您的服务器并从shell运行预生成的脚本。
+	您可以从此屏幕监控进度。</p>
+	<p>如果构建成功完成，请根据需要更新php.ini。要应用更改，请执行平滑重启。</p>
+	<p>如果构建由于错误停止，可能缺少必需的软件包。安装它们后，重新运行相同命令，此页面将显示更新的日志。有关LSPHP的更多信息，请访问 <a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">LiteSpeed文档</a>。</p>
+	<p>如果您以root身份登录，可以直接运行命令：<br><code>%%manual_script%%</code></p>
+	<p>如果您以具有sudo权限的用户身份登录，可以使用sudo运行命令，并在提示时输入root密码。
+	<code>sudo %%manual_script%%</code></p>';
+$_gmsg['buildphp_nobrowserrefresh'] = '在构建PHP时，请勿使用浏览器的刷新、后退和前进按钮。';
+$_gmsg['buildphp_introbadge'] = 'LSPHP';
+$_gmsg['buildphp_introinstallguide'] = '打开安装指南';
+$_gmsg['buildphp_introlead'] = 'LSPHP是带有LSAPI支持构建的PHP。它是LiteSpeed Web Server和OpenLiteSpeed用来高效运行PHP应用的PHP运行时。';
+$_gmsg['buildphp_intromanualbody'] = '手动编译主要适用于特殊平台、自定义模块需求，或不适合使用仓库软件包的环境。';
+$_gmsg['buildphp_intromanualitem1'] = '当你需要自定义源码构建时，使用这一路径。';
+$_gmsg['buildphp_intromanualitem2'] = '此向导可帮助你准备并监控源码编译过程。';
+$_gmsg['buildphp_intromanualitem3'] = '它适用于高级或特殊场景部署。';
+$_gmsg['buildphp_intromanualtitle'] = '仅在需要时从源码编译';
+$_gmsg['buildphp_intronotebody'] = '如果你已经确定需要自定义源码构建，请继续进入手动编译流程。';
+$_gmsg['buildphp_intronotetitle'] = '何时继续使用此工具';
+$_gmsg['buildphp_introrecommendedbody'] = '对于大多数部署，请直接从LiteSpeed Repository安装预编译的LSPHP软件包。这是最简单、最快捷的推荐方式。';
+$_gmsg['buildphp_introrecommendeditem1'] = '常见Linux发行版和多个PHP版本都提供预编译软件包。';
+$_gmsg['buildphp_introrecommendeditem2'] = '你可以从仓库安装所需的版本和扩展。';
+$_gmsg['buildphp_introrecommendeditem3'] = '这是大多数生产服务器的推荐方式。';
+$_gmsg['buildphp_introrecommendedtitle'] = '推荐给大多数服务器';
+$_gmsg['buildphp_introtitle'] = '在LiteSpeed上运行PHP，请使用LSPHP';
+$_gmsg['buildphp_phpver'] = 'PHP版本';
+$_gmsg['buildphp_restoredefault'] = '恢复默认设置';
+$_gmsg['buildphp_continuecompile'] = '我需要从源代码手动编译';
+$_gmsg['buildphp_step0'] = '选择安装方式';
+$_gmsg['buildphp_step1'] = '选择PHP版本';
+$_gmsg['buildphp_step2'] = '选择编译选项';
+$_gmsg['buildphp_step3'] = '下载源代码';
+$_gmsg['buildphp_step4'] = '运行并监控编译';
+$_gmsg['buildphp_stopduetoerr'] = '由于错误停止。请检查日志并手动修复。';
+$_gmsg['buildphp_suhosin'] = '（General Hardening）仅支持PHP 5';
+$_gmsg['buildphp_updatever'] = '如果要使用此处未列出的版本，可以手动更新以下设置文件 ';
+$_gmsg['buildphp_useprevconf'] = '使用上一次编译的配置文件';
 $_gmsg['menu_usermanual'] = '用户手册';
 $_gmsg['tab_mod'] = '模块';
 $_gmsg['l_ctxmd'] = '模块处理程序上下文';

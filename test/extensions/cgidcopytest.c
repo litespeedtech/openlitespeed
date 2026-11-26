@@ -1,9 +1,12 @@
-/* Run as root in a disposable container; fixtures stay in a private /tmp dir.
+/* Run as root in a disposable container; fixtures stay in a private /run dir
+ * because copy-source ancestors must be root-protected and /tmp is not.
  * Build from the repository root:
  * cc -ffunction-sections -fdata-sections -Isrc/extensions/cgi
  *    test/extensions/cgidcopytest.c src/extensions/cgi/rootcheck.c
  *    src/extensions/cgi/use_bwrap.c src/extensions/cgi/nsopts.c
- *           -Wl,--gc-sections -Wl,--wrap=malloc -Wl,--wrap=getpwuid -Wl,--wrap=stat
+ *    -Wl,--gc-sections -Wl,--wrap=malloc -Wl,--wrap=getpwuid
+ *    -Wl,--wrap=getpwuid_r -Wl,--wrap=initgroups -Wl,--wrap=setgroups
+ *    -Wl,--wrap=stat
  *           -o /tmp/test_copy_source
  * No bubblewrap process or CGI is executed by this test.
  */
@@ -25,7 +28,6 @@
 
 static int failures;
 static int checks;
-static int advisory_warnings;
 static int skipped_copies;
 static int stderr_lines;
 static int error_callbacks;
@@ -37,6 +39,12 @@ static int malloc_fail_after;
 static int passwd_fail;
 static int injected_failures;
 static uid_t request_uid = 12345;
+static int group_lookup_mode;
+static int initgroups_fail;
+static int setgroups_fail;
+static int initgroups_calls;
+static int setgroups_calls;
+static gid_t setgroups_gid;
 
 /* Compile-only discovery fixture; bubblewrap itself is never executed. */
 int __real_stat(const char *path, struct stat *st);
@@ -75,13 +83,60 @@ struct passwd *__wrap_getpwuid(uid_t uid)
     return __real_getpwuid(uid);
 }
 
+int __wrap_getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen,
+                      struct passwd **result)
+{
+    (void)uid;
+    if (group_lookup_mode == 2)
+    {
+        *result = NULL;
+        return EIO;
+    }
+    if (group_lookup_mode == 3)
+    {
+        *result = NULL;
+        return 0;
+    }
+    if (buflen < 5)
+        return ERANGE;
+    strcpy(buf, "site");
+    memset(pwd, 0, sizeof(*pwd));
+    pwd->pw_name = buf;
+    pwd->pw_gid = group_lookup_mode == 1 ? 9002 : 9001;
+    *result = pwd;
+    return 0;
+}
+
+int __wrap_initgroups(const char *user, gid_t gid)
+{
+    (void)user;
+    (void)gid;
+    ++initgroups_calls;
+    if (initgroups_fail)
+    {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+int __wrap_setgroups(size_t size, const gid_t *list)
+{
+    ++setgroups_calls;
+    setgroups_gid = size && list ? list[0] : 0;
+    if (setgroups_fail)
+    {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
 /* use_bwrap.c dependencies; the test only builds its argv and reads copy fds. */
 int apply_rlimits_uid_chroot_stderr(lscgid_t *cgi) { (void)cgi; abort(); }
 void ls_stderr(const char *fmt, ...)
 {
     ++stderr_lines;
-    if (strstr(fmt, "continuing copy"))
-        ++advisory_warnings;
     if (strstr(fmt, "continuing CGI startup"))
         ++skipped_copies;
 }
@@ -294,19 +349,50 @@ static void copy_success_cases(const char *path, const char *reason)
     namespace_copy(path, OP_FLAG_ALLOW_NOTEXIST, 0, name);
 }
 
-static void copy_warning_cases(const char *path, const char *reason)
+static void group_policy_tests(void)
 {
-    int before = advisory_warnings;
-    char name[128];
-    snprintf(name, sizeof(name), "COPY still copies despite %s", reason);
-    bwrap_copy(path, 0, 0, name);
-    snprintf(name, sizeof(name), "COPY-TRY still copies despite %s", reason);
-    bwrap_copy(path, 1, 0, name);
-    snprintf(name, sizeof(name), "namespace still copies despite %s", reason);
-    namespace_copy(path, 0, 0, name);
-    snprintf(name, sizeof(name), "optional namespace still copies despite %s", reason);
-    namespace_copy(path, OP_FLAG_ALLOW_NOTEXIST, 0, name);
-    expect(advisory_warnings == before + 4, "policy warnings explain that copy continues");
+    int rc;
+
+    group_lookup_mode = initgroups_fail = setgroups_fail = 0;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == 0 && initgroups_calls == 1 && setgroups_calls == 0,
+           "primary gid uses the account's supplementary groups");
+
+    group_lookup_mode = 1;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == 0 && initgroups_calls == 0 && setgroups_calls == 1 &&
+           setgroups_gid == 9001, "non-primary gid uses that gid alone");
+
+    group_lookup_mode = 2;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == 0 && initgroups_calls == 0 && setgroups_calls == 1 &&
+           setgroups_gid == 9001, "NSS lookup failure falls back to gid alone");
+
+    group_lookup_mode = 3;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == 0 && initgroups_calls == 0 && setgroups_calls == 1 &&
+           setgroups_gid == 9001, "unknown uid falls back to gid alone");
+
+    group_lookup_mode = 0;
+    initgroups_fail = 1;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == 0 && initgroups_calls == 1 && setgroups_calls == 1 &&
+           setgroups_gid == 9001, "initgroups failure falls back to gid alone");
+
+    initgroups_fail = 0;
+    group_lookup_mode = 1;
+    setgroups_fail = 1;
+    initgroups_calls = setgroups_calls = 0;
+    rc = rootcheck_set_account_groups(9000, 9001);
+    expect(rc == -1 && errno == EPERM && setgroups_calls == 1,
+           "setgroups failure remains fatal");
+
+    group_lookup_mode = initgroups_fail = setgroups_fail = 0;
 }
 
 int main(void)
@@ -316,7 +402,7 @@ int main(void)
         fprintf(stderr, "Run in a disposable container as root.\n");
         return 77;
     }
-    char directory[] = "/tmp/lscgid-copy-source.XXXXXX";
+    char directory[] = "/run/lscgid-copy-source.XXXXXX";
     must(mkdtemp(directory) != NULL, "mkdtemp");
     char file[256], link[256], missing[256], fifo[256];
     snprintf(file, sizeof(file), "%s/site.conf", directory);
@@ -329,6 +415,7 @@ int main(void)
          "write");
     must(close(fd) == 0, "close");
     rootcheck_set_error_callback(error_callback);
+    group_policy_tests();
 
     policy("root-owned copy source", check_root_copy_source, file, 0);
     policy("root-owned config", check_root_protected_file, file, 0);
@@ -417,18 +504,18 @@ int main(void)
 
     must(chmod(file, 0660) == 0, "chmod group-write");
     policy("report group-writable copy source", check_root_copy_source, file, 403);
-    copy_warning_cases(file, "group-write policy warning");
+    copy_failure_cases(file, "group-write policy");
     must(chmod(file, 0642) == 0, "chmod other-write");
     policy("report other-writable copy source", check_root_copy_source, file, 403);
-    copy_warning_cases(file, "other-write policy warning");
+    copy_failure_cases(file, "other-write policy");
     must(chmod(file, 0640) == 0, "chmod restore file");
     must(chmod(directory, 0777) == 0, "chmod directory");
     policy("report writable source directory", check_root_copy_source, file, 403);
-    copy_warning_cases(file, "writable directory policy warning");
+    copy_failure_cases(file, "writable directory policy");
     must(chmod(directory, 0700) == 0, "chmod restore directory");
     must(chown(directory, 8, 0) == 0, "chown directory");
     policy("report non-root source directory", check_root_copy_source, file, 403);
-    copy_warning_cases(file, "service-owned directory policy warning");
+    copy_failure_cases(file, "service-owned directory policy");
     must(chown(directory, 0, 0) == 0, "chown restore directory");
 
     must(symlink(file, link) == 0, "symlink");
@@ -437,7 +524,73 @@ int main(void)
            link, 403);
     must(lchown(link, 8, 12345) == 0, "lchown");
     policy("report non-root symlink", check_root_copy_source, link, 403);
-    copy_warning_cases(link, "service-owned symlink policy warning");
+    copy_failure_cases(link, "service-owned symlink policy");
+
+    /* Every traversed directory and symlink matters, not just the final
+     * object's immediate parent. */
+    {
+        char userdir[512], userlink[520], rootlink[520];
+        char rootlink_in_user[520], via[1024];
+        int other;
+
+        snprintf(userdir, sizeof(userdir), "%s/userdir", directory);
+        snprintf(userlink, sizeof(userlink), "%s/a", userdir);
+        snprintf(rootlink, sizeof(rootlink), "%s/rootlink", directory);
+        snprintf(rootlink_in_user, sizeof(rootlink_in_user), "%s/r", userdir);
+        must(mkdir(userdir, 0755) == 0, "mkdir user directory");
+        must(chown(userdir, 8, 12345) == 0, "chown user directory");
+        must(symlink(directory, userlink) == 0, "user directory symlink");
+        must(lchown(userlink, 8, 12345) == 0,
+             "lchown user directory symlink");
+        must(symlink(directory, rootlink_in_user) == 0,
+             "root link in user dir");
+        must(symlink(directory, rootlink) == 0, "root directory symlink");
+        must(chown(file, 0, 0) == 0, "chown file to root for path cases");
+
+        snprintf(via, sizeof(via), "%s/site.conf", userlink);
+        policy("refuse user-owned intermediate symlink",
+               check_root_copy_source, via, 403);
+        copy_failure_cases(via, "user-owned intermediate symlink");
+        snprintf(via, sizeof(via), "%s/site.conf", rootlink_in_user);
+        policy("refuse root link inside user-owned directory",
+               check_root_copy_source, via, 403);
+        copy_failure_cases(via, "root link inside user-owned directory");
+        snprintf(via, sizeof(via), "%s/../site.conf", userdir);
+        policy("refuse '..' through user-owned directory",
+               check_root_copy_source, via, 403);
+        snprintf(via, sizeof(via), "%s/site.conf", rootlink);
+        policy("accept root-owned intermediate symlink in protected dir",
+               check_root_copy_source, via, 0);
+        snprintf(via, sizeof(via), "%s/./userdir/../site.conf", directory);
+        policy("refuse path that passes through user directory",
+               check_root_copy_source, via, 403);
+        snprintf(via, sizeof(via), "%s/../%s/site.conf", directory,
+                 strrchr(directory, '/') + 1);
+        policy("accept '..' within protected directories",
+               check_root_copy_source, via, 0);
+        policy("refuse relative copy source", check_root_copy_source,
+               "site.conf", 500);
+
+        other = open("/dev/null", O_RDONLY);
+        must(other >= 0, "open /dev/null");
+        expect(check_root_copy_source_fd(file, other) == 403,
+               "refuse fd that is not the checked file");
+        close(other);
+        other = open(file, O_RDONLY);
+        must(other >= 0, "open checked file");
+        expect(check_root_copy_source_fd(file, other) == 0,
+               "accept fd of the checked file");
+        close(other);
+        expect(check_root_copy_source_fd(file, -1) == 500,
+               "report an invalid copy fd as an internal error");
+
+        must(unlink(rootlink) == 0, "unlink root directory symlink");
+        must(unlink(rootlink_in_user) == 0,
+             "unlink root link in user dir");
+        must(unlink(userlink) == 0, "unlink user directory symlink");
+        must(rmdir(userdir) == 0, "rmdir user directory");
+        must(chown(file, 8, 12345) == 0, "restore service owner");
+    }
     policy("missing source remains 404", check_root_copy_source, missing, 404);
     policy("report directory as copy data", check_root_copy_source, directory, 403);
     must(mkfifo(fifo, 0600) == 0, "mkfifo");

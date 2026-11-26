@@ -14,7 +14,6 @@
 global $_gmsg;
 
 $_gmsg['menu_cloudimage'] = 'クラウドイメージ';
-$_gmsg['menu_compilephp'] = 'LSPHP のコンパイル';
 $_gmsg['menu_dashboard'] = '概要';
 $_gmsg['menu_devgroup'] = '開発者メーリングリスト';
 $_gmsg['menu_docs'] = 'ドキュメント';
@@ -760,67 +759,6 @@ $_gmsg['btn_toggle'] = '切替';
 $_gmsg['service_totalreq'] = '合計リクエスト数';
 $_gmsg['service_waitq'] = '待ちキュー';
 $_gmsg['service_willrefresh'] = '現在のページは数秒後にリフレッシュされます...';
-$_gmsg['buildphp_addonmodules'] = 'アドオンモジュール';
-$_gmsg['buildphp_binarylocnote'] = 'ビルドプロセスが成功すると、LSPHP バイナリは %%server_root%%fcgi-bin/ の配下に名前が %%binname%% で作成され、
-		そして lsphp%%phpver%% のシンボリックリンクが新しく作成されるか又はビルドされたバイナリが更新されます。
-		%%binname%% が既に存在する場合は、%%binname%%.bak に名前が変更されます。';
-$_gmsg['buildphp_compilerflags'] = 'コンパイラフラグ';
-$_gmsg['buildphp_confparam'] = 'パラメータの設定';
-$_gmsg['buildphp_confsaved'] = '設定を保存しました。次回のビルドで再利用できます。';
-$_gmsg['buildphp_detaillog'] = '詳細ログ';
-$_gmsg['buildphp_enableextnote'] = '拡張機能を有効にするには、php.ini設定ファイルに以下が追加されていることを確認してください。
-				また、拡張機能がインストールされているディレクトリを特定するためにログの詳細を確認し、
-				php.iniの設定ファイルのextensionsパスにディレクトリを追加する必要があります。';
-$_gmsg['buildphp_errchmod'] = 'chmod に失敗しました:';
-$_gmsg['buildphp_errcreatescript'] = 'スクリプトの作成に失敗しました';
-$_gmsg['buildphp_errinprogress'] = '現在のバッチが進行中です。';
-$_gmsg['buildphp_errnobash'] = 'このビルドツールでは、bashをインストールする必要があります（コマンド：pkg_add -r bash）。 次のステップに進む前に、bashが利用可能であることを確認してください。';
-$_gmsg['buildphp_errquotes'] = 'シングルクォートを使用してダブルクォートを置き換えてください';
-$_gmsg['buildphp_extrapathenv'] = '追加 PATH 環境変数';
-$_gmsg['buildphp_failgenscript'] = 'ビルドスクリプトの生成に失敗しました。まず、手動でエラーを修正してください。';
-$_gmsg['buildphp_failsaveconf'] = '現在の設定を保存できません。';
-$_gmsg['buildphp_finishsuccess'] = '正常に終了しました。';
-$_gmsg['buildphp_installpathprefix'] = 'インストールパスのプレフィックス';
-$_gmsg['buildphp_loadconf'] = '設定をロードする';
-$_gmsg['buildphp_mailheader1'] = 'PHPメールヘッダーパッチ';
-$_gmsg['buildphp_mailheader2'] = 'メールソースを識別する';
-$_gmsg['buildphp_mainstatus'] = 'メインステータス';
-$_gmsg['buildphp_manualrunnotice'] = '<p>セキュリティ上の理由から、サーバーにログインし、シェルから事前生成済みのスクリプトを実行してください。
-	この画面で進行状況を確認できます。</p>
-	<p>ビルドが正常に完了したら、必要に応じて php.ini を更新してください。変更を反映するには、グレースフル再起動を実行してください。</p>
-	<p>ビルドがエラーで停止した場合は、必要なパッケージが不足している可能性があります。インストール後に同じコマンドを再実行すると、このページに更新後のログが表示されます。LSPHP の詳細については、<a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">LiteSpeed documentation</a> を参照してください。</p>
-	<p>root としてログインした場合は、次のコマンドをそのまま実行できます: <br><code>%%manual_script%%</code></p>
-	<p>sudo 権限を持つユーザーとしてログインした場合は、sudo 付きでコマンドを実行し、表示されたら root パスワードを入力してください。
-	<code>sudo %%manual_script%%</code></p>';
-$_gmsg['buildphp_nobrowserrefresh'] = 'PHPをビルドする際には、ブラウザのリフレッシュ、前後のボタンを使わないでください。';
-$_gmsg['buildphp_introbadge'] = 'LSPHP';
-$_gmsg['buildphp_introinstallguide'] = 'インストールガイドを開く';
-$_gmsg['buildphp_introlead'] = 'LSPHP は LSAPI サポート付きでビルドされた PHP です。LiteSpeed Web Server と OpenLiteSpeed が PHP アプリケーションを効率よく配信するために使用する PHP ランタイムです。';
-$_gmsg['buildphp_intromanualbody'] = '手動コンパイルは、主に特殊なプラットフォーム、カスタムモジュール要件、またはリポジトリのパッケージが適さない環境向けです。';
-$_gmsg['buildphp_intromanualitem1'] = 'カスタムソースビルドが必要な場合にこの経路を使用してください。';
-$_gmsg['buildphp_intromanualitem2'] = 'このウィザードは、ソースビルドの準備と進行確認を支援します。';
-$_gmsg['buildphp_intromanualitem3'] = '上級者向け、または特殊な環境向けの手順です。';
-$_gmsg['buildphp_intromanualtitle'] = '必要な場合のみソースからコンパイル';
-$_gmsg['buildphp_intronotebody'] = 'カスタムソースビルドが必要だと分かっている場合は、手動コンパイルのワークフローに進んでください。';
-$_gmsg['buildphp_intronotetitle'] = 'このツールを続行するタイミング';
-$_gmsg['buildphp_introrecommendedbody'] = 'ほとんどの環境では、LiteSpeed Repository からビルド済みの LSPHP パッケージをインストールしてください。これが簡単かつ迅速に導入できる推奨ルートです。';
-$_gmsg['buildphp_introrecommendeditem1'] = '一般的な Linux ディストリビューションと複数の PHP バージョン向けにビルド済みパッケージが用意されています。';
-$_gmsg['buildphp_introrecommendeditem2'] = '必要なバージョンと拡張機能だけをリポジトリからインストールできます。';
-$_gmsg['buildphp_introrecommendeditem3'] = 'ほとんどの本番サーバーで推奨される方法です。';
-$_gmsg['buildphp_introrecommendedtitle'] = 'ほとんどのサーバーに推奨';
-$_gmsg['buildphp_introtitle'] = 'LiteSpeed で PHP を動かすには LSPHP を使用';
-$_gmsg['buildphp_phpver'] = 'PHPバージョン';
-$_gmsg['buildphp_restoredefault'] = 'デフォルトに戻す';
-$_gmsg['buildphp_continuecompile'] = 'ソースから手動コンパイルする';
-$_gmsg['buildphp_step0'] = '導入方法を選択';
-$_gmsg['buildphp_step1'] = 'PHPバージョンを選択';
-$_gmsg['buildphp_step2'] = 'ビルドオプションを選択';
-$_gmsg['buildphp_step3'] = 'ソースコードをダウンロード';
-$_gmsg['buildphp_step4'] = 'ビルド実行と監視';
-$_gmsg['buildphp_stopduetoerr'] = 'エラーのために停止しました。 ログを確認して手動で修正してください。';
-$_gmsg['buildphp_suhosin'] = '（General Hardening）は PHP 5 のみをサポートします';
-$_gmsg['buildphp_updatever'] = 'ここに記載されていないバージョンを使用する場合は、次の設定ファイルを手動で更新してください ';
-$_gmsg['buildphp_useprevconf'] = '以前のビルドの設定を使用する';
 $_gmsg['mail_howto_secure'] = '
 直ちに次の推奨セキュリティ対策を実施してください:
 
@@ -888,6 +826,68 @@ $_gmsg['note_delete_ref_script_handler_field'] = '%%owner%% スクリプトハ�
 $_gmsg['l_dynreqpersec'] = '動的 リクエスト/秒';
 $_gmsg['l_maxdynrespheadersize'] = '最大動的応答ヘッダーサイズ(バイト)';
 $_gmsg['l_maxdynrespsize'] = '最大動的応答ボディサイズ(バイト)';
+$_gmsg['menu_compilephp'] = 'LSPHP のコンパイル';
+$_gmsg['buildphp_addonmodules'] = 'アドオンモジュール';
+$_gmsg['buildphp_binarylocnote'] = 'ビルドプロセスが成功すると、LSPHP バイナリは %%server_root%%fcgi-bin/ の配下に名前が %%binname%% で作成され、
+		そして lsphp%%phpver%% のシンボリックリンクが新しく作成されるか又はビルドされたバイナリが更新されます。
+		%%binname%% が既に存在する場合は、%%binname%%.bak に名前が変更されます。';
+$_gmsg['buildphp_compilerflags'] = 'コンパイラフラグ';
+$_gmsg['buildphp_confparam'] = 'パラメータの設定';
+$_gmsg['buildphp_confsaved'] = '設定を保存しました。次回のビルドで再利用できます。';
+$_gmsg['buildphp_detaillog'] = '詳細ログ';
+$_gmsg['buildphp_enableextnote'] = '拡張機能を有効にするには、php.ini設定ファイルに以下が追加されていることを確認してください。
+				また、拡張機能がインストールされているディレクトリを特定するためにログの詳細を確認し、
+				php.iniの設定ファイルのextensionsパスにディレクトリを追加する必要があります。';
+$_gmsg['buildphp_errchmod'] = 'chmod に失敗しました:';
+$_gmsg['buildphp_errcreatescript'] = 'スクリプトの作成に失敗しました';
+$_gmsg['buildphp_errinprogress'] = '現在のバッチが進行中です。';
+$_gmsg['buildphp_errnobash'] = 'このビルドツールでは、bashをインストールする必要があります（コマンド：pkg_add -r bash）。 次のステップに進む前に、bashが利用可能であることを確認してください。';
+$_gmsg['buildphp_errquotes'] = 'シングルクォートを使用してダブルクォートを置き換えてください';
+$_gmsg['buildphp_extrapathenv'] = '追加 PATH 環境変数';
+$_gmsg['buildphp_failgenscript'] = 'ビルドスクリプトの生成に失敗しました。まず、手動でエラーを修正してください。';
+$_gmsg['buildphp_failsaveconf'] = '現在の設定を保存できません。';
+$_gmsg['buildphp_finishsuccess'] = '正常に終了しました。';
+$_gmsg['buildphp_installpathprefix'] = 'インストールパスのプレフィックス';
+$_gmsg['buildphp_loadconf'] = '設定をロードする';
+$_gmsg['buildphp_mailheader1'] = 'PHPメールヘッダーパッチ';
+$_gmsg['buildphp_mailheader2'] = 'メールソースを識別する';
+$_gmsg['buildphp_mainstatus'] = 'メインステータス';
+$_gmsg['buildphp_manualrunnotice'] = '<p>セキュリティ上の理由から、サーバーにログインし、シェルから事前生成済みのスクリプトを実行してください。
+	この画面で進行状況を確認できます。</p>
+	<p>ビルドが正常に完了したら、必要に応じて php.ini を更新してください。変更を反映するには、グレースフル再起動を実行してください。</p>
+	<p>ビルドがエラーで停止した場合は、必要なパッケージが不足している可能性があります。インストール後に同じコマンドを再実行すると、このページに更新後のログが表示されます。LSPHP の詳細については、<a href="https://docs.litespeedtech.com/lsws/extapp/php/" rel="noopener noreferrer" target="_blank">LiteSpeed documentation</a> を参照してください。</p>
+	<p>root としてログインした場合は、次のコマンドをそのまま実行できます: <br><code>%%manual_script%%</code></p>
+	<p>sudo 権限を持つユーザーとしてログインした場合は、sudo 付きでコマンドを実行し、表示されたら root パスワードを入力してください。
+	<code>sudo %%manual_script%%</code></p>';
+$_gmsg['buildphp_nobrowserrefresh'] = 'PHPをビルドする際には、ブラウザのリフレッシュ、前後のボタンを使わないでください。';
+$_gmsg['buildphp_introbadge'] = 'LSPHP';
+$_gmsg['buildphp_introinstallguide'] = 'インストールガイドを開く';
+$_gmsg['buildphp_introlead'] = 'LSPHP は LSAPI サポート付きでビルドされた PHP です。LiteSpeed Web Server と OpenLiteSpeed が PHP アプリケーションを効率よく配信するために使用する PHP ランタイムです。';
+$_gmsg['buildphp_intromanualbody'] = '手動コンパイルは、主に特殊なプラットフォーム、カスタムモジュール要件、またはリポジトリのパッケージが適さない環境向けです。';
+$_gmsg['buildphp_intromanualitem1'] = 'カスタムソースビルドが必要な場合にこの経路を使用してください。';
+$_gmsg['buildphp_intromanualitem2'] = 'このウィザードは、ソースビルドの準備と進行確認を支援します。';
+$_gmsg['buildphp_intromanualitem3'] = '上級者向け、または特殊な環境向けの手順です。';
+$_gmsg['buildphp_intromanualtitle'] = '必要な場合のみソースからコンパイル';
+$_gmsg['buildphp_intronotebody'] = 'カスタムソースビルドが必要だと分かっている場合は、手動コンパイルのワークフローに進んでください。';
+$_gmsg['buildphp_intronotetitle'] = 'このツールを続行するタイミング';
+$_gmsg['buildphp_introrecommendedbody'] = 'ほとんどの環境では、LiteSpeed Repository からビルド済みの LSPHP パッケージをインストールしてください。これが簡単かつ迅速に導入できる推奨ルートです。';
+$_gmsg['buildphp_introrecommendeditem1'] = '一般的な Linux ディストリビューションと複数の PHP バージョン向けにビルド済みパッケージが用意されています。';
+$_gmsg['buildphp_introrecommendeditem2'] = '必要なバージョンと拡張機能だけをリポジトリからインストールできます。';
+$_gmsg['buildphp_introrecommendeditem3'] = 'ほとんどの本番サーバーで推奨される方法です。';
+$_gmsg['buildphp_introrecommendedtitle'] = 'ほとんどのサーバーに推奨';
+$_gmsg['buildphp_introtitle'] = 'LiteSpeed で PHP を動かすには LSPHP を使用';
+$_gmsg['buildphp_phpver'] = 'PHPバージョン';
+$_gmsg['buildphp_restoredefault'] = 'デフォルトに戻す';
+$_gmsg['buildphp_continuecompile'] = 'ソースから手動コンパイルする';
+$_gmsg['buildphp_step0'] = '導入方法を選択';
+$_gmsg['buildphp_step1'] = 'PHPバージョンを選択';
+$_gmsg['buildphp_step2'] = 'ビルドオプションを選択';
+$_gmsg['buildphp_step3'] = 'ソースコードをダウンロード';
+$_gmsg['buildphp_step4'] = 'ビルド実行と監視';
+$_gmsg['buildphp_stopduetoerr'] = 'エラーのために停止しました。 ログを確認して手動で修正してください。';
+$_gmsg['buildphp_suhosin'] = '（General Hardening）は PHP 5 のみをサポートします';
+$_gmsg['buildphp_updatever'] = 'ここに記載されていないバージョンを使用する場合は、次の設定ファイルを手動で更新してください ';
+$_gmsg['buildphp_useprevconf'] = '以前のビルドの設定を使用する';
 $_gmsg['menu_usermanual'] = 'ユーザーマニュアル';
 $_gmsg['tab_mod'] = 'モジュール';
 $_gmsg['l_ctxmd'] = 'モジュールハンドラコンテキスト';

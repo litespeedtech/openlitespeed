@@ -45,6 +45,21 @@ int ls_fio_open(const char *pathname, int flags, mode_t mode)
     }
 }
 
+FILE *ls_fio_fopen_for_read(const char *pathname, const char *mode)
+{
+    int fd = ls_fio_open(pathname, O_RDONLY | O_NONBLOCK, 0);
+    if (fd == -1)
+        return NULL;
+    FILE *fp = fdopen(fd, mode);
+    if (fp == NULL)
+    {
+        int saved_errno = errno;
+        ls_fio_close(fd);
+        errno = saved_errno;
+    }
+    return fp;
+}
+
 int ls_fio_close(int fd)
 {
     int ret;

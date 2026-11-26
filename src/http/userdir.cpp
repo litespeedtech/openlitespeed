@@ -30,10 +30,26 @@
 #else
 #include <unistd.h>
 #endif
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/md5.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <string.h>
 #include <bcrypt.h>
+
+
+int UserDir::s_iMaxBcryptCost = 12;
+
+
+// Return the cost of a "$2?$NN$..." hash, or -1 if the cost field is malformed.
+static int getBcryptCost(const char *hash)
+{
+    if (hash[4] < '0' || hash[4] > '9' || hash[5] < '0' || hash[5] > '9'
+        || hash[6] != '$')
+        return -1;
+    return (hash[4] - '0') * 10 + hash[5] - '0';
+}
 
 
 UserDir::~UserDir()
@@ -150,6 +166,41 @@ const AuthUser *UserDir::getRequiredUser(HttpSession *pSession,
 }
 
 
+/*
+ * Entries for names that exist are bounded by the DB, but every unknown
+ * name looked up would add one. Once the cache reaches maxCacheSize, drop
+ * expired unknown entries and entries from an older store generation, at
+ * most once per cache timeout, and stop caching new unknown names while it
+ * is still full.
+ */
+static int canCacheUnknown(HashDataCache *pCache, int gen)
+{
+    if ((int)pCache->size() < pCache->getMaxSize())
+        return 1;
+    int expire = pCache->getExpire();
+    if (DateTime::s_curTime - pCache->getLastPurge()
+        >= (expire > 0 ? expire : 1))
+    {
+        pCache->setLastPurge(DateTime::s_curTime);
+        HashDataCache::iterator iter = pCache->begin();
+        while (iter != pCache->end())
+        {
+            AuthData *pData = (AuthData *)iter.second();
+            HashDataCache::iterator iterCur = iter;
+            iter = pCache->next(iter);
+            if (pData->getStoreGen() != gen
+                || (!pData->isExist()
+                    && pData->getTimestamp() + expire <= DateTime::s_curTime))
+            {
+                pCache->erase(iterCur);
+                delete pData;
+            }
+        }
+    }
+    return (int)pCache->size() < pCache->getMaxSize();
+}
+
+
 const AuthUser *UserDir::getUser(HttpSession *pSession,
                                  HashDataCache *pCache,
                                  const char *pKey, int len, int *ready)
@@ -162,18 +213,21 @@ const AuthUser *UserDir::getUser(HttpSession *pSession,
         pUser = (AuthUser *)iter.second();
         if (pUser)
         {
-            if (pUser->getTimestamp() + pCache->getExpire() > DateTime::s_curTime)
-                return pUser;
-            if (!isUserStoreChanged(pUser->getTimestamp()))
+            // An entry loaded before a detected change is stale even if it
+            // has not expired; an expired one rechecks the store.
+            if (pUser->getStoreGen() == getUserStoreGen())
             {
-                pUser->setTimestamp(DateTime::s_curTime);
-                return pUser;
+                if (pUser->getTimestamp() + pCache->getExpire()
+                    > DateTime::s_curTime)
+                    return pUser;
+                if (!isUserStoreChanged(pUser->getStoreGen()))
+                {
+                    pUser->setTimestamp(DateTime::s_curTime);
+                    return pUser;
+                }
             }
-            else
-            {
-                pCache->erase(iter);
-                delete pUser;
-            }
+            pCache->erase(iter);
+            delete pUser;
         }
     }
     pUser = getUserFromStore(pSession, pCache, pKey, len, ready);
@@ -183,6 +237,8 @@ const AuthUser *UserDir::getUser(HttpSession *pSession,
         return NULL;
     if (!pUser)
     {
+        if (!canCacheUnknown(pCache, getUserStoreGen()))
+            return NULL;
         pUser = new AuthUser();
         if (!pUser)
             return NULL;
@@ -193,8 +249,20 @@ const AuthUser *UserDir::getUser(HttpSession *pSession,
     {
         if (pUser->getEncMethod() == ENCRYPT_PLAIN)
             pUser->updatePasswdEncMethod();
+        if (pUser->getEncMethod() == ENCRYPT_PLAIN)
+            LS_WARN("[UserDir] %s: user '%.*s' has no supported password "
+                    "hash and cannot log in; plain-text passwords are no "
+                    "longer accepted, store a bcrypt hash (htpasswd -B).",
+                    getUserStoreURI(), len, pKey);
+        else if (pUser->getEncMethod() == ENCRYPT_BCRYPT
+                 && getBcryptCost(pUser->getPasswd()) > s_iMaxBcryptCost)
+            LS_WARN("[UserDir] %s: user '%.*s' has bcrypt cost %d above "
+                    "maxBcryptCost %d and cannot log in; rehash it with a "
+                    "lower cost.", getUserStoreURI(), len, pKey,
+                    getBcryptCost(pUser->getPasswd()), s_iMaxBcryptCost);
     }
     pUser->setTimestamp(DateTime::s_curTime);
+    pUser->setStoreGen(getUserStoreGen());
     if (pCache->insert(pUser->getKey(), pUser) == pCache->end())
     {
         delete pUser;
@@ -217,18 +285,20 @@ const StringList *UserDir::getGroup(HttpSession *pSession,
         pGroup = (AuthGroup *)iter.second();
         if (pGroup)
         {
-            if (pGroup->getTimestamp() + pCache->getExpire() > DateTime::s_curTime)
-                return pGroup;
-            if (!isGroupStoreChanged(pGroup->getTimestamp()))
+            // Same staleness rules as getUser().
+            if (pGroup->getStoreGen() == getGroupStoreGen())
             {
-                pGroup->setTimestamp(DateTime::s_curTime);
-                return pGroup;
+                if (pGroup->getTimestamp() + pCache->getExpire()
+                    > DateTime::s_curTime)
+                    return pGroup;
+                if (!isGroupStoreChanged(pGroup->getStoreGen()))
+                {
+                    pGroup->setTimestamp(DateTime::s_curTime);
+                    return pGroup;
+                }
             }
-            else
-            {
-                pCache->erase(iter);
-                delete pGroup;
-            }
+            pCache->erase(iter);
+            delete pGroup;
         }
     }
     pGroup = getGroupFromStore(pSession, pCache, pKey, len, ready);
@@ -238,6 +308,8 @@ const StringList *UserDir::getGroup(HttpSession *pSession,
         return NULL;
     if (!pGroup)
     {
+        if (!canCacheUnknown(pCache, getGroupStoreGen()))
+            return NULL;
         pGroup = new AuthGroup();
         if (!pGroup)
             return NULL;
@@ -245,6 +317,7 @@ const StringList *UserDir::getGroup(HttpSession *pSession,
         pGroup->setExist(0);
     }
     pGroup->setTimestamp(DateTime::s_curTime);
+    pGroup->setStoreGen(getGroupStoreGen());
     if (pCache->insert(pGroup->getKey(), pGroup) == pCache->end())
     {
         delete pGroup;
@@ -456,6 +529,89 @@ static int verifyBcrypt(const char *hash, const char *passwd)
 }
 
 
+static int verifyPasswd(const AuthUser *pUser, const char *pStored,
+                        const char *pPasswd)
+{
+    const char *pCrypted;
+    switch (pUser->getEncMethod())
+    {
+    case ENCRYPT_UNKNOWN:
+    case ENCRYPT_PLAIN:
+        // Not a supported hash. Plain-text passwords are rejected;
+        // UserDir::getUser() logs a warning when such a user is loaded.
+        break;
+    case ENCRYPT_CRYPT:
+        // crypt() may return NULL for a setting it does not support.
+        pCrypted = crypt(pPasswd, pStored);
+        if (pCrypted && strcmp(pStored, pCrypted) == 0)
+            return 0;
+        // A wrong password is routine; at error level any client could
+        // flood the log.
+        LS_DBG("[UserDir::authenticate] Failed in ENCRYPT_CRYPT type.");
+        break;
+    case ENCRYPT_MD5:
+        if (verifyMD5(pStored, pPasswd, 0) == 0)
+            return 0;
+        break;
+    case ENCRYPT_APMD5:
+        if (verifyApMD5(pStored, pPasswd) == 0)
+            return 0;
+        break;
+    case ENCRYPT_SHA:
+        if (verifySHA(pStored, pPasswd, 0) == 0)
+            return 0;
+        break;
+    case ENCRYPT_SMD5:
+        if (verifyMD5(pStored, pPasswd, 1) == 0)
+            return 0;
+        break;
+    case ENCRYPT_SSHA:
+        if (verifySHA(pStored, pPasswd, 1) == 0)
+            return 0;
+        break;
+    case ENCRYPT_BCRYPT:
+        // bcrypt blocks the event loop and each cost step doubles the work;
+        // refuse hashes above the limit. UserDir::getUser() logs a warning
+        // when such a user is loaded.
+        if (getBcryptCost(pStored) > UserDir::getMaxBcryptCost())
+            break;
+        if (verifyBcrypt(pStored, pPasswd) == 0)
+            return 0;
+        break;
+
+    }
+    return SC_401;
+}
+
+
+/*
+ * Password check results are cached as HMAC-SHA256 digests under a random
+ * per-process key: a repeated request costs one HMAC instead of a bcrypt or
+ * crypt() run, and plain passwords are never kept in memory. The digest is
+ * truncated to 128 bits to keep the per-user cache entry small; without the
+ * key, matching it still takes about 2^128 online guesses.
+ */
+static int digestPasswd(const char *pPasswd, unsigned char *pDigest)
+{
+    static unsigned char s_achKey[32];
+    static int s_iKeyReady = 0;
+    unsigned char achMac[EVP_MAX_MD_SIZE];
+    unsigned int len;
+
+    if (!s_iKeyReady)
+    {
+        if (RAND_bytes(s_achKey, sizeof(s_achKey)) != 1)
+            return LS_FAIL;
+        s_iKeyReady = 1;
+    }
+    if (!HMAC(EVP_sha256(), s_achKey, sizeof(s_achKey),
+              (const unsigned char *)pPasswd, strlen(pPasswd), achMac, &len))
+        return LS_FAIL;
+    memcpy(pDigest, achMac, AUTH_PASSWD_DIGEST_LEN);
+    return 0;
+}
+
+
 int UserDir::authenticate(HttpSession *pSession, const char *pUserName,
                           int len,
                           const char *pPasswd, int encryptMethod,
@@ -474,48 +630,27 @@ int UserDir::authenticate(HttpSession *pSession, const char *pUserName,
 
     //LS_DBG("[UserDir::authenticate] EncMethod %d, pStored %s, passwd %s.",
     //       pUser->getEncMethod(), pStored, pPasswd);
-    if (pStored)
-    {
-        switch (pUser->getEncMethod())
-        {
-        case ENCRYPT_UNKNOWN:
-        case ENCRYPT_PLAIN:
-            if (strcmp(pPasswd, pUser->getPasswd()) == 0)
-                return 0;
-        //fall through
-        case ENCRYPT_CRYPT:
-            if (strcmp(pStored, crypt(pPasswd, pStored)) == 0)
-                return 0;
-            LS_ERROR("[UserDir::authenticate] Failed in ENCRYPT_CRYPT type.");
-            break;
-        case ENCRYPT_MD5:
-            if (verifyMD5(pStored, pPasswd, 0) == 0)
-                return 0;
-            break;
-        case ENCRYPT_APMD5:
-            if (verifyApMD5(pStored, pPasswd) == 0)
-                return 0;
-            break;
-        case ENCRYPT_SHA:
-            if (verifySHA(pStored, pPasswd, 0) == 0)
-                return 0;
-            break;
-        case ENCRYPT_SMD5:
-            if (verifyMD5(pStored, pPasswd, 1) == 0)
-                return 0;
-            break;
-        case ENCRYPT_SSHA:
-            if (verifySHA(pStored, pPasswd, 1) == 0)
-                return 0;
-            break;
-        case ENCRYPT_BCRYPT:
-            if (verifyBcrypt(pStored, pPasswd) == 0)
-                return 0;
-            break;
+    if (!pStored)
+        return SC_401;
 
+    // The cache lives in the AuthUser, which is replaced when the user DB
+    // changes, so a cached result never outlives the stored hash it checked.
+    unsigned char achDigest[AUTH_PASSWD_DIGEST_LEN];
+    int cacheable = (digestPasswd(pPasswd, achDigest) == 0);
+    if (cacheable)
+    {
+        switch (pUser->getCachedPasswdResult(achDigest))
+        {
+        case AuthUser::PASSWD_MATCH:
+            return 0;
+        case AuthUser::PASSWD_MISMATCH:
+            return SC_401;
         }
     }
-    return SC_401;
+    int ret = verifyPasswd(pUser, pStored, pPasswd);
+    if (cacheable)
+        pUser->setCachedPasswdResult(achDigest, ret == 0);
+    return ret;
 }
 
 

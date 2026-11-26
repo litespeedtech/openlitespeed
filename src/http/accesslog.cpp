@@ -33,6 +33,7 @@
 #include <extensions/fcgi/fcgiapp.h>
 #include <extensions/fcgi/fcgiappconfig.h>
 #include <extensions/registry/extappregistry.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -337,6 +338,8 @@ static int logTime(AutoBuf *pBuf, time_t lTime, uint32_t microsec,
     int n;
     unsigned long long v = 0;
     const char *fmt = NULL;
+    if (pBuf->available() < 64 && pBuf->guarantee(64))
+        return LS_FAIL;
     if (pFmt && *pFmt != '%')
     {
         if (strcmp(pFmt, "sec") == 0)
@@ -487,6 +490,8 @@ void AccessLog::customLog(HttpSession *pSession, CustomFormat *pLogFmt, bool doF
                         pSession->getReqTimeUs(), pItem->m_sExtra.c_str());
             else
             {
+                if (m_buf.available() < 30 && m_buf.guarantee(30))
+                    return;
                 DateTime::getLogTime(pSession->getReqTime(), m_buf.end());
                 m_buf.used(28);
             }
@@ -690,6 +695,8 @@ void AccessLog::log(const char *pVHostName, int len, HttpSession *pSession)
 {
     if (pVHostName)
     {
+        if (m_buf.available() < len + 4 && m_buf.guarantee(len + 4))
+            return;
         m_buf.append_unsafe('[');
         appendStr(pVHostName, len);
         m_buf.append_unsafe(']');
@@ -728,13 +735,22 @@ void AccessLog::log(HttpSession *pSession)
     n = RequestVars::getReqVar(pSession, REF_REMOTE_HOST, pAddr,
                                sizeof(achTemp));
 
+    if (m_buf.available() < 256 && m_buf.guarantee(256))
+        return;
     m_buf.append_unsafe(pAddr, n);
     if (!pUser)
         m_buf.append_unsafe(" - - ", 5);
     else
     {
-        n = ls_snprintf(m_buf.end(), 70, " - \"%s\" ", pUser);
-        m_buf.used(n);
+        size_t userLen = strlen(pUser);
+        if (userLen > INT_MAX - 6)
+            return;
+        if (m_buf.available() < (int)userLen + 6
+            && m_buf.guarantee((int)userLen + 6))
+            return;
+        m_buf.append_unsafe(" - \"", 4);
+        m_buf.append_unsafe(pUser, (int)userLen);
+        m_buf.append_unsafe("\" ", 2);
     }
 
     DateTime::getLogTime(pSession->getReqTime(), m_buf.end());
@@ -743,6 +759,8 @@ void AccessLog::log(HttpSession *pSession)
     char *pOrgReqLine = (char *)pReq->getOrgReqLine();
     n = fixHttpVer(pSession, pOrgReqLine, n);
     appendEscape(pOrgReqLine, n);
+    if (m_buf.available() < 128 && m_buf.guarantee(128))
+        return;
     m_buf.append_unsafe('"');
     m_buf.append_unsafe(' ');
     m_buf.append_unsafe(
@@ -756,23 +774,23 @@ void AccessLog::log(HttpSession *pSession)
     }
     if (getAccessLogHeader() & LOG_REFERER)
     {
-        m_buf.append_unsafe(' ');
+        m_buf.append(' ');
         appendStr(pReq->getHeader(HttpHeader::H_REFERER),
                   pReq->getHeaderLen(HttpHeader::H_REFERER));
     }
     if (getAccessLogHeader() & LOG_USERAGENT)
     {
-        m_buf.append_unsafe(' ');
+        m_buf.append(' ');
         appendStr(pReq->getHeader(HttpHeader::H_USERAGENT),
                   pReq->getHeaderLen(HttpHeader::H_USERAGENT));
     }
     if (getAccessLogHeader() & LOG_VHOST)
     {
-        m_buf.append_unsafe(' ');
+        m_buf.append(' ');
         appendStr(pReq->getHeader(HttpHeader::H_HOST),
                   pReq->getHeaderLen(HttpHeader::H_HOST));
     }
-    m_buf.append_unsafe('\n');
+    m_buf.append('\n');
     if ((m_buf.size() > MAX_LOG_LINE_LEN)
         || !asyncAccessLog())
         flush();
@@ -843,21 +861,27 @@ void AccessLog::setRollingSize(off_t size)
 
 int  AccessLog::getLogString(HttpSession *pSession, const char *log_pattern, char *pBuf, int bufLen)
 {
+    if (bufLen <= 0)
+        return -1;
+
     CustomFormat *pLogFmt = parseLogFormat(log_pattern);
     if (!pLogFmt)
         return -1;
+    int oldSize = m_buf.size();
     customLog(pSession, pLogFmt, false);  //Set flase to not flush the buffer
     delete pLogFmt;
 
     //Need to copy the accesslog to pBuf
     int ret = 0;
-    if (m_buf.size() > 0)
+    int logLen = m_buf.size() - oldSize;
+    if (logLen > 0)
     {
-        if(m_buf.size() < bufLen)
-            bufLen = m_buf.size();
-        memcpy(pBuf, m_buf.begin(), bufLen);
+        if (logLen < bufLen)
+            bufLen = logLen;
+        memcpy(pBuf, m_buf.begin() + oldSize, bufLen);
         ret = bufLen;
     }
+    m_buf.resize(oldSize);
 
     return ret;
 }

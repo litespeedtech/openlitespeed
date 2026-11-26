@@ -12,6 +12,16 @@ class Product extends ProductBase
         return 'OpenLiteSpeed';
     }
 
+    public static function getAdminSocketEnvName()
+    {
+        return 'LSWS_ADMIN_SOCK';
+    }
+
+    protected function getReleaseEnvName()
+    {
+        return 'LSWS_EDITION';
+    }
+
     protected function getBuildProbeBinaries()
     {
         return [

@@ -560,10 +560,17 @@ class PluginVersion
     }
 
     /**
+     * Apply any custom LSCWP default settings files to $pluginDir. Run only as
+     * the install owner: writes into that tenant directory follow symlinks.
      *
      * @since 1.17.5
+     * @since 1.17.13.1  Merges a custom const.default.json over
+     *     the shipped one instead of replacing it, unless not a JSON object.
+     *     Logs why a custom file was not applied, instead of a PHP warning.
      *
      * @param string $pluginDir  The WordPress plugin directory.
+     *
+     * @throws LSCMException  Thrown indirectly by Logger::error() call.
      */
     public static function tryCopyLscwpDefaultConf( $pluginDir )
     {
@@ -578,13 +585,101 @@ class PluginVersion
             $customConfFilePath =
                 Context::LOCAL_PLUGIN_DIR . "/$customConfFileName";
 
-            if ( file_exists($customConfFilePath) ) {
-                copy(
+            if ( !file_exists($customConfFilePath) ) {
+                continue;
+            }
+
+            $targetFilePath =
+                "$pluginDir/litespeed-cache/data/$customConfFileName";
+
+            if ( $customConfFileName === self::LSCWP_DEFAULTS_JSON_FILE_NAME ) {
+                $failure = self::mergeLscwpDefaultsJson(
                     $customConfFilePath,
-                    "$pluginDir/litespeed-cache/data/$customConfFileName"
+                    $targetFilePath
+                );
+            }
+            else {
+                /**
+                 * Silenced as in mergeLscwpDefaultsJson(); logged below.
+                 */
+                $failure = @copy($customConfFilePath, $targetFilePath)
+                    ? ''
+                    : "it could not be copied to $targetFilePath";
+            }
+
+            if ( $failure !== '' ) {
+                Logger::error(
+                    'Failed to apply custom LSCache for WordPress default '
+                        . "settings file $customConfFilePath: $failure."
                 );
             }
         }
+    }
+
+    /**
+     * Overlay a custom LSCWP const.default.json's top-level settings on the
+     * plugin's shipped copy, so omitted settings keep LSCWP's defaults, which
+     * exist only in that file. Custom values replace shipped ones whole.
+     *
+     * A custom file that is not a JSON object changes nothing; a shipped file
+     * that is missing or not one is replaced by the custom file as-is.
+     * Decoded as objects, so {} stays {} and a top-level list is rejected.
+     *
+     * PHP < 7.1 renames a "" key to "_empty_"; accepted, as LSCWP 7.9.2 needs
+     * PHP 7.4, ships no such key and ignores unknown ones.
+     *
+     * File I/O warnings are suppressed: failures are returned, and a warning
+     * displayed in this user-side run would replace UserCommand's result.
+     *
+     * @since 1.17.13.1
+     *
+     * @param string $customFile  Path to the custom const.default.json file.
+     * @param string $targetFile  Path to the plugin's const.default.json file.
+     *
+     * @return string  Empty when $targetFile was written, else why it was not.
+     */
+    private static function mergeLscwpDefaultsJson( $customFile, $targetFile )
+    {
+        $customRaw = @file_get_contents($customFile);
+
+        if ( $customRaw === false ) {
+            return 'it could not be read';
+        }
+
+        $custom = json_decode($customRaw);
+
+        if ( !($custom instanceof \stdClass) ) {
+            return 'it does not contain a valid JSON object';
+        }
+
+        $writeFailure = "could not write $targetFile";
+
+        $shipped = null;
+
+        if ( is_file($targetFile) ) {
+            $shipped = json_decode((string) @file_get_contents($targetFile));
+        }
+
+        if ( !($shipped instanceof \stdClass) ) {
+            return @copy($customFile, $targetFile) ? '' : $writeFailure;
+        }
+
+        foreach ( get_object_vars($custom) as $key => $value ) {
+            $shipped->$key = $value;
+        }
+
+        $json = json_encode(
+            $shipped,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+        );
+
+        if ( $json === false ) {
+            return 'the merged settings could not be encoded as JSON';
+        }
+
+        return (@file_put_contents($targetFile, "$json\n") !== false)
+            ? ''
+            : $writeFailure;
     }
 
     /**
@@ -605,6 +700,8 @@ class PluginVersion
      * @throws LSCMException  Thrown indirectly by self::getInstance() call.
      * @throws LSCMException  Thrown indirectly by
      *     $instance->getCurrentVersion() call.
+     * @throws LSCMException  Thrown indirectly by
+     *     self::tryCopyLscwpDefaultConf() call.
      * @throws LSCMException  Thrown indirectly by Logger::debug() call.
      */
     public static function prepareUserInstall( $pluginDir, $version = '' )

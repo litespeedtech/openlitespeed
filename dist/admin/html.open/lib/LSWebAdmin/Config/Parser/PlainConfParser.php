@@ -219,7 +219,7 @@ class PlainConfParser
         // A wildcard include (e.g. "include conf.d/*.conf") matches zero or more
         // files. Expand it and fold every matched file's top-level entries into
         // the include node, just like a single include would. A pattern that
-        // matches nothing is valid (DirectAdmin ships empty conf.d), so it is
+        // matches nothing is valid (an empty conf.d is common), so it is
         // never an error.
         $matches = glob($fullpath, GLOB_NOSORT);
         if ($matches === false || empty($matches)) {

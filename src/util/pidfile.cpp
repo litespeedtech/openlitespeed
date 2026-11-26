@@ -68,9 +68,21 @@ int PidFile::openPidFile(const char *pPidFile)
     //closePidFile();
     if (m_iFd == -1)
     {
-        m_iFd  = ls_fio_open(pPidFile, O_WRONLY | O_CREAT, 0644);
+        m_iFd  = ls_fio_open(pPidFile,
+                            O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0644);
         if (m_iFd != -1)
-            fcntl(m_iFd, F_SETFD,  FD_CLOEXEC);
+        {
+            struct stat st;
+            if (fstat(m_iFd, &st) == -1 || !S_ISREG(st.st_mode)
+                || st.st_nlink != 1 || st.st_uid != geteuid())
+            {
+                close(m_iFd);
+                m_iFd = -1;
+                errno = EPERM;
+            }
+            else
+                fcntl(m_iFd, F_SETFD, FD_CLOEXEC);
+        }
     }
     return m_iFd;
 }

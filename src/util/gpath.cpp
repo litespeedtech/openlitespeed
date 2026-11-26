@@ -579,7 +579,7 @@ int  GPath::readFile(char *pBuf, int bufLen, const char *pName,
     int fd;
     if (getAbsoluteFile(achFilePath, 512, pBase, pName) == -1)
         return LS_FAIL;
-    fd = ls_fio_open(achFilePath, O_RDONLY, 0644);
+    fd = ls_fio_open(achFilePath, O_RDONLY | O_NONBLOCK, 0644);
     if (fd == -1)
         return LS_FAIL;
     int ret = ls_fio_read(fd, pBuf, bufLen);

@@ -29,7 +29,7 @@ class session;
 
 #define MNAME                       mod_security
 #define ModuleNameStr               "mod_security"
-#define VERSIONNUMBER               "1.4"
+#define VERSIONNUMBER               "1.5"
 
 #define MODULE_VERSION_INFO         ModuleNameStr " " VERSIONNUMBER
 
@@ -45,9 +45,21 @@ using namespace modsecurity;
 typedef struct msc_conf_t_{
     ModSecurity            *modsec;
     RulesSet               *rules_set;
-    int                     enable;
+    int                     enable;     //MSC_ENABLE_*
     int                     level;
 } msc_conf_t;
+
+/**
+ * MSC_ENABLE_ALWAYS also scans requests that the server marks with the
+ * "modsecurity=off" env, which static file cache and lscache hits set to skip
+ * re-scanning a URL that already passed once.
+ */
+enum
+{
+    MSC_ENABLE_OFF = 0,
+    MSC_ENABLE_ON,
+    MSC_ENABLE_ALWAYS,
+};
 
 
 typedef struct ModData_t
@@ -263,8 +275,15 @@ static void *ParseConfig(module_param_info_t *param, int param_count,
         }
         else if (param[i].key_index == 0)
         {
-            if (strcasecmp(param[i].val, "on") != 0 &&
-                strcasecmp(param[i].val, "off") != 0)
+            int enable = -1;
+            if (strcasecmp(param[i].val, "on") == 0)
+                enable = MSC_ENABLE_ON;
+            else if (strcasecmp(param[i].val, "off") == 0)
+                enable = MSC_ENABLE_OFF;
+            else if (strcasecmp(param[i].val, "always") == 0)
+                enable = MSC_ENABLE_ALWAYS;
+
+            if (enable == -1)
             {
                 g_api->log(NULL, LSI_LOG_ERROR,
                            "[Module:%s] ParseConfig error, '%s %s' not"
@@ -273,7 +292,7 @@ static void *ParseConfig(module_param_info_t *param, int param_count,
                            param[i].val);
             }
             else {
-                pConfig->enable = (strcasecmp(param[i].val, "on") == 0);
+                pConfig->enable = enable;
                 {
                     g_api->log(NULL, LSI_LOG_INFO,  "[Module:%s] Enable flag "
                                "interpreted as %d\n", ModuleNameStr,
@@ -419,8 +438,11 @@ static int createModData(lsi_param_t *rec, msc_conf_t *conf)
     return LSI_OK;
 }
 
-static int isBypassCheck(lsi_session_t *session)
+static int isBypassCheck(lsi_session_t *session, int enable)
 {
+    if (enable == MSC_ENABLE_ALWAYS)
+        return 0;
+
     char var[4] = {0};
     int len = g_api->get_req_env(session,
                                  "modsecurity", 11, var, sizeof(var));
@@ -441,14 +463,14 @@ static int UriMapHook(lsi_param_t *rec)
         return LSI_OK;
     }
 
-    if (conf->enable == 0)
+    if (conf->enable == MSC_ENABLE_OFF)
     {
         g_api->log(session, LSI_LOG_DEBUG,  "[Module:%s] Disabled.\n",
                    ModuleNameStr);
         return LSI_OK;
     }
 
-    if (isBypassCheck(session))
+    if (isBypassCheck(session, conf->enable))
     {
         g_api->log(session, LSI_LOG_DEBUG,  "[Module:%s] bypassed for serving "
                    "from cache.\n", ModuleNameStr);
@@ -695,7 +717,8 @@ static int respHeaderHook(lsi_param_t *rec)
         return LSI_OK;
     }
 
-    if (isBypassCheck(session))
+    msc_conf_t *conf = (msc_conf_t *)g_api->get_config(session, &MNAME);
+    if (isBypassCheck(session, conf ? conf->enable : MSC_ENABLE_ON))
     {
         myData->chkRespBody = false;
         g_api->log(session, LSI_LOG_DEBUG,  "[Module:%s] bypassed for serving "

@@ -41,6 +41,7 @@
 #include <util/gpath.h>
 
 #include <http/httpserverconfig.h>
+#include <http/httpcgitool.h>
 #include <http/httpreq.h>
 #include <http/httpheader.h>
 #include <http/httpsession.h>
@@ -2049,6 +2050,27 @@ static int createEntry(lsi_param_t *rec)
         g_api->log(rec->session, LSI_LOG_DEBUG,
                    "[%s] cacheTofile to be cancelled for HEAD request.\n",
                    ModuleNameStr);
+        return 0;
+    }
+
+    //A stored body can only be labelled gzip or br on a hit, so do not
+    //store any other encoding, e.g. zstd, deflate or a list like "br, zstd",
+    //including a list split across repeated fields.
+    struct iovec encodingIov[2] = {{NULL, 0}, {NULL, 0}};
+    int encodingCount = g_api->get_resp_header(rec->session,
+                        LSI_RSPHDR_CONTENT_ENCODING, NULL, 0, encodingIov, 2);
+    const char *pEncoding = (const char *)encodingIov[0].iov_base;
+    int encodingLen = encodingIov[0].iov_len;
+    int encoding = HttpCgiTool::parseContentEncoding(pEncoding, encodingLen);
+    if (encodingCount > 1
+        || (encodingCount == 1 && encodingLen > 0
+            && encoding != UPSTREAM_ENCODING_GZIP
+            && encoding != UPSTREAM_ENCODING_BR))
+    {
+        clearHooks(rec->session);
+        g_api->log(rec->session, LSI_LOG_DEBUG,
+                   "[%s] cacheTofile to be cancelled for Content-Encoding "
+                   "\"%.*s\".\n", ModuleNameStr, encodingLen, pEncoding);
         return 0;
     }
 

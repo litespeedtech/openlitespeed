@@ -34,6 +34,8 @@ ExtConn::ExtConn()
     , m_iToClose(0)
     , m_iInProcess(0)
     , m_iCPState(0)
+    , m_iReused(0)
+    , m_iRespStarted(0)
     , m_tmLastAccess(0)
     , m_iReqProcessed(0)
     , m_pWorker(NULL)
@@ -90,6 +92,9 @@ int ExtConn::assignReq(ExtRequest *pReq)
         pReq->setHttpError(ret);
         return ret;
     }
+    //addRequest() may close a pooled connection it cannot reuse.
+    m_iReused = (getState() == PROCESSING);
+    m_iRespStarted = 0;
     m_tmLastAccess = DateTime::s_curTime;
     if (getState() == PROCESSING)
     {
@@ -126,6 +131,8 @@ int ExtConn::reconnect()
     LS_DBG_L(this, "[ExtConn] reconnect()");
     if (m_iState != DISCONNECTED)
         close();
+    m_iReused = 0;
+    m_iRespStarted = 0;
     if (m_pWorker)
         return connect(MultiplexerFactory::getMultiplexer());
     else
@@ -136,6 +143,15 @@ int ExtConn::reconnect()
 int ExtConn::connect(Multiplexer *pMplx)
 {
     m_pWorker->startOnDemond(0);
+    if (!m_pWorker->readyToConnect())
+    {
+        LS_DBG_L(this, "[ExtConn] [%s] is not ready to connect yet, skip connect()",
+                 m_pWorker->getURL());
+        // The caller reports errno to connectionError(); EAGAIN queues the
+        // request to retry instead of counting a connect failure.
+        errno = EAGAIN;
+        return LS_FAIL;
+    }
     return connectEx(pMplx);
 }
 
@@ -337,10 +353,9 @@ void ExtConn::onSecTimer()
                 LS_NOTICE(this, "ExtConn timed out while processing.");
                 connError(ETIMEDOUT);
             }
-            else if ((secs == 10) && (getReq()->isRecoverable()))
+            else if ((secs == 10) && getReq()->isResponsePending())
             {
-//                 LS_DBG_L(this, "No response in 10 seconds, possible dead "
-//                          "lock, try starting a new instance.");
+                // Starting another worker does not replay this request.
                 m_pWorker->addNewProcess();
             }
         }
@@ -356,6 +371,35 @@ void ExtConn::onSecTimer()
 }
 
 
+int ExtConn::read(char *pBuf, int size)
+{
+    int ret = EdStream::read(pBuf, size);
+    if (ret > 0)
+        m_iRespStarted = 1;
+    return ret;
+}
+
+
+int ExtConn::readv(struct iovec *vector, int count)
+{
+    int ret = EdStream::readv(vector, count);
+    if (ret > 0)
+        m_iRespStarted = 1;
+    return ret;
+}
+
+
+//The backend closed the connection before sending anything for the current
+//request. On a pooled connection, e.g. one an lsphp child dropped when it
+//exited at its request limit, the request most likely never ran. On a fresh
+//connection only a backend that always writes first can show that.
+bool ExtConn::isClosedBeforeResponse(int error) const
+{
+    return !m_iRespStarted && (m_iReused || writesBeforeRunning())
+           && (error == EPIPE || error == ECONNRESET);
+}
+
+
 int ExtConn::connError(int errCode)
 {
     LS_DBG_L(this,
@@ -368,6 +412,9 @@ int ExtConn::connError(int errCode)
     ExtRequest *pReq = getReq();
     if (pReq)
     {
+        //Both retry paths below consult isRecoverable(), which lets a
+        //non-idempotent request retry only in this case.
+        pReq->setClosedBeforeResponse(isClosedBeforeResponse(errCode));
         if (((m_pWorker->getConnPool().getFreeConns() == 0)
              || ((pReq->getAttempts() % 3) == 0)) &&
             ((errCode == EPIPE) || (errCode == ECONNRESET)) &&

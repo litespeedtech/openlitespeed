@@ -62,6 +62,8 @@ class UserDir
     HashDataCache    *m_pCacheGroup;
     int               m_encryptMethod;
 
+    static int        s_iMaxBcryptCost;
+
     UserDir(const UserDir &);
     UserDir &operator=(const UserDir &);
 
@@ -120,9 +122,14 @@ public:
     virtual const char *getUserStoreURI() = 0;
     virtual const char *getGroupStoreURI() = 0;
     virtual int isGroupDBAvail() = 0;
-    virtual int isUserStoreChanged(long tm)   {  return 1;    }
-    virtual int isGroupStoreChanged(long tm)  {   return 1;   }
+    virtual int isUserStoreChanged(int gen)   {  return 1;    }
+    virtual int isGroupStoreChanged(int gen)  {   return 1;   }
+    virtual int getUserStoreGen()             {   return 0;   }
+    virtual int getGroupStoreGen()            {   return 0;   }
     void onTimer();
+
+    static void setMaxBcryptCost(int cost)  {   s_iMaxBcryptCost = cost;    }
+    static int getMaxBcryptCost()           {   return s_iMaxBcryptCost;    }
 };
 
 class PlainFileUserDir : public UserDir
@@ -161,8 +168,11 @@ public:
     {   return m_pGroupStore != NULL;   }
 
     int setDataStore(const char *pFile, const char *pGroup);
-    int isUserStoreChanged(long tm)   {  return m_pUserStore->isStoreChanged(tm);    }
-    int isGroupStoreChanged(long tm)  {  return m_pGroupStore->isStoreChanged(tm);   }
+    int isUserStoreChanged(int gen)   {  return m_pUserStore->isStoreChanged(gen);   }
+    int isGroupStoreChanged(int gen)  {  return m_pGroupStore->isStoreChanged(gen);  }
+    int getUserStoreGen()   {   return m_pUserStore->getGeneration();     }
+    int getGroupStoreGen()
+    {   return m_pGroupStore ? m_pGroupStore->getGeneration() : 0;       }
 
 };
 

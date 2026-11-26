@@ -24,6 +24,7 @@
 #include <http/httphandler.h>
 #include <http/httpreq.h>
 #include <http/httpmethod.h>
+#include <http/httpmime.h>
 #include <http/httpserverconfig.h>
 #include <http/httpvhost.h>
 #include <http/staticfilecachedata.h>
@@ -34,6 +35,17 @@
 #include "unittest-cpp/UnitTest++.h"
 
 #include <http/httpstatuscode.h>
+
+#include <limits.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 class HttpReqTst : public HttpReq, public LogSession
 {
@@ -50,7 +62,6 @@ public:
     int append(const char *pBuf, int size)
     {   return HttpReq::appendTestHeaderData(pBuf, size); }
 };
-
 
 class ProxyContextTestHandler : public HttpHandler
 {
@@ -82,6 +93,102 @@ static lsxpack_err_code addUnpackedReqHeader(UpkdHdrBuilder &builder,
     header->hpack_index = hpackIndex;
     return builder.process(header);
 }
+
+
+static int processStaticPathFd(HttpVHost &vhost, const char *uri, int *fd)
+{
+    HttpReqTst req;
+    req.appendLogId("processStaticPath");
+    req.reset(0);
+    req.setILog(&req);
+    req.setVHost(&vhost);
+    int ret = req.setCurrentURL(uri, strlen(uri), 1);
+    if (ret)
+        return ret;
+    ret = req.processContext();
+    if (ret)
+        return ret;
+    ret = req.processContextPath();
+    if (ret == 0 && fd)
+        *fd = req.transferReqFileFd();
+    return ret;
+}
+
+
+static int processStaticPath(HttpVHost &vhost, const char *uri)
+{
+    return processStaticPathFd(vhost, uri, NULL);
+}
+
+
+TEST(HttpReqTest_redirectContextStatus)
+{
+    HttpVHost vhost("redirect-context-test");
+    HttpContext *context = vhost.addContext("/old/", HandlerType::HT_REDIRECT,
+                                           "https://example.com/new/", NULL, 1);
+    CHECK(context != NULL);
+    if (!context)
+        return;
+    const int codes[] = { 301, 302, 307, 308, 403, 404, 410, 503 };
+    for (const int *p = codes; p < codes + sizeof(codes) / sizeof(codes[0]); ++p)
+    {
+        int code = HttpStatusCode::getInstance().codeToIndex(*p);
+        context->redirectCode(code);
+        HttpReqTst req;
+        req.reset(0);
+        req.setILog(&req);
+        req.setVHost(&vhost);
+        CHECK_EQUAL(0, req.setCurrentURL("/old/file", 9, 1));
+        CHECK_EQUAL(0, req.processContext());
+        CHECK_EQUAL(code, req.processContextPath());
+        if (*p < 400)
+        {
+            CHECK(req.getLocation() != NULL);
+            if (req.getLocation())
+                CHECK_EQUAL("https://example.com/new/file", req.getLocation());
+        }
+    }
+    context->redirectCode(-1);
+    CHECK_EQUAL(SC_302, processStaticPath(vhost, "/old/file"));
+}
+
+
+static int writeTestFile(const char *path, const char *contents)
+{
+    FILE *fp = fopen(path, "w");
+    if (!fp)
+        return -1;
+    int ret = fputs(contents, fp);
+    if (fclose(fp) != 0)
+        return -1;
+    return ret < 0 ? -1 : 0;
+}
+
+
+class TestHttpMimeScope
+{
+    HttpMime m_mime;
+    HttpMime *m_oldMime;
+
+public:
+    TestHttpMimeScope()
+        : m_oldMime(HttpMime::getMime())
+    {
+        if (!m_oldMime)
+            HttpMime::setMime(&m_mime);
+        HttpMime::initBlank();
+        if (!HttpMime::getMime()->getDefault())
+            HttpMime::getMime()->initDefault();
+    }
+
+    ~TestHttpMimeScope()
+    {
+        if (!m_oldMime)
+            HttpMime::setMime(NULL);
+    }
+};
+
+
 SUITE(HttpReqTest)
 {
     TEST(HttpReqTest_testFragment)
@@ -288,6 +395,74 @@ SUITE(HttpReqTest)
         //                strlen( pNSHValue ) ) );
     }
 
+    TEST(HttpReqTest_parseAcceptEncodingTokens)
+    {
+        struct TestCase
+        {
+            const char *value;
+            bool gzip;
+            bool br;
+        };
+        const TestCase cases[] =
+        {
+            { "gzip, br", true, true },
+            { "xgzip, bravo", false, false },
+            { "x-gzip, bravo", true, false },
+            { "gzip;q=0, br; q=0.000", false, false },
+            { "gzip;q=0.5, br;q=1", true, true },
+            { "gzip;q=0.25, br;q=0.875", true, true },
+            { "gzip;q=0.8000, br;q=1.0000", true, true },
+            { "gzip;q=0.0000, br;q=1.0001", false, false },
+            { "*;q=0.5", true, true },
+            { "gzip;q=0, *;q=1", false, true },
+            { "gzip;q=bogus, *;q=1", false, true },
+            { "gzip;q=1.001, br;q=1.000", false, true },
+            { "gzip\r\nAccept-Encoding: gzip;q=0, *;q=1", false, true }
+        };
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        {
+            char request[512];
+            int len = snprintf(request, sizeof(request),
+                "GET / HTTP/1.1\r\nHost: example.test\r\n"
+                "Accept-Encoding: %s\r\n\r\n", cases[i].value);
+            HttpReqTst req;
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(request, len));
+            CHECK_EQUAL(cases[i].gzip,
+                        !!(req.gzipAcceptable() & REQ_GZIP_ACCEPT));
+            CHECK_EQUAL(cases[i].br,
+                        !!(req.brAcceptable() & REQ_BR_ACCEPT));
+        }
+    }
+
+    TEST(HttpReqTest_combineUnpackedAcceptEncodingFields)
+    {
+        HttpReqTst req;
+        req.reset(0);
+        UnpackedHeaders *headers = new UnpackedHeaders();
+        UpkdHdrBuilder builder(headers, false);
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder, ":method", 7,
+                                                     "GET", 3));
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder, ":scheme", 7,
+                                                     "https", 5));
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder, ":authority", 10,
+                                                     "example.test", 12));
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder, ":path", 5,
+                                                     "/", 1));
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder,
+            "accept-encoding", 15, "gzip", 4,
+            LSHPACK_HDR_ACCEPT_ENCODING));
+        CHECK_EQUAL(LSXPACK_OK, addUnpackedReqHeader(builder,
+            "accept-encoding", 15, "gzip;q=0, *;q=1", 15,
+            LSHPACK_HDR_ACCEPT_ENCODING));
+        CHECK_EQUAL(LSXPACK_OK, builder.end());
+
+        CHECK_EQUAL(0, req.processUnpackedHeaders(builder.retrieveHeaders()));
+        CHECK(!(req.gzipAcceptable() & REQ_GZIP_ACCEPT));
+        CHECK(req.brAcceptable() & REQ_BR_ACCEPT);
+    }
+
     TEST(HttpReqTest_testParseHeader2)
     {
         const char pInput[] =
@@ -469,6 +644,255 @@ SUITE(HttpReqTest)
             CHECK(strncmp(req.getHeaderBuf().getp(pCookie->valOff),
                           "value", 5) == 0);
         }
+    }
+
+    //returns REQ_GZIP_ACCEPT | REQ_BR_ACCEPT << 2 | REQ_ZSTD_ACCEPT << 4
+    static int parseAcceptEncoding(const char *pValue)
+    {
+        char achReq[256];
+        snprintf(achReq, sizeof(achReq), "GET / HTTP/1.1\r\n"
+                 "Host: www.example.com\r\n"
+                 "Accept-Encoding: %s\r\n\r\n", pValue);
+        HttpReqTst req;
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK(0 == req.append(achReq, strlen(achReq)));
+        CHECK(HttpReq::HEADER_OK == req.getStatus());
+        return (req.gzipAcceptable() & REQ_GZIP_ACCEPT)
+               | (req.brAcceptable() & REQ_BR_ACCEPT) << 2
+               | (req.zstdAcceptable() & REQ_ZSTD_ACCEPT) << 4;
+    }
+
+    TEST(HttpReqTest_testAcceptEncodingWeights)
+    {
+        const int gz = REQ_GZIP_ACCEPT;
+        const int br = REQ_BR_ACCEPT << 2;
+        const int zs = REQ_ZSTD_ACCEPT << 4;
+        CHECK_EQUAL(gz | br | zs, parseAcceptEncoding("gzip, deflate, br, zstd"));
+        CHECK_EQUAL(gz, parseAcceptEncoding("gzip, br;q=0, zstd;q=0"));
+        CHECK_EQUAL(gz, parseAcceptEncoding("gzip;q=1.0, br; q=0.000, zstd;Q=0."));
+        CHECK_EQUAL(gz | br, parseAcceptEncoding("GZIP;q=0.5,BR;q=0.001"));
+        CHECK_EQUAL(br, parseAcceptEncoding("gzip;q=0;foo=1, br"));
+        CHECK_EQUAL(gz, parseAcceptEncoding("x-gzip"));
+        //tokens are matched whole, not as substrings
+        CHECK_EQUAL(0, parseAcceptEncoding("brotli, gzipx, zstd2, identity"));
+        //"*" accepts every coding that is not listed, including zstd
+        CHECK_EQUAL(gz | br | zs, parseAcceptEncoding("*"));
+        CHECK_EQUAL(gz | br, parseAcceptEncoding("zstd;q=0, *"));
+        CHECK_EQUAL(zs, parseAcceptEncoding("zstd, *;q=0"));
+    }
+
+    static void checkMergedCookies(HttpReqTst &req, const char *pExpected,
+                                   const char *pBody)
+    {
+        int expectedLen = strlen(pExpected);
+        CHECK(HttpReq::HEADER_OK == req.getStatus());
+        CHECK(req.getHeaderLen(HttpHeader::H_COOKIE) == expectedLen);
+        CHECK(strncmp(req.getHeader(HttpHeader::H_COOKIE), pExpected,
+                      expectedLen) == 0);
+
+        int keyLen, valLen;
+        const char *pVal;
+        for (int i = 0; i < req.getUnknownHeaderCount(); ++i)
+        {
+            const char *pKey = req.getUnknownHeaderByIndex(i, keyLen, pVal,
+                                                           valLen);
+            CHECK(!(keyLen == 6 && strncasecmp(pKey, "Cookie", 6) == 0));
+        }
+
+        // The merged line ends the header block; buffered body bytes follow.
+        const char *pHeaderEnd = req.getHeaderBuf().getp(
+                                     req.getHttpHeaderEnd());
+        CHECK(strncmp(pHeaderEnd - expectedLen - 4, pExpected,
+                      expectedLen) == 0);
+        CHECK(memcmp(pHeaderEnd - 4, "\r\n\r\n", 4) == 0);
+        int bodyLen = strlen(pBody);
+        CHECK(req.pendingHeaderDataLen() == bodyLen);
+        CHECK(memcmp(pHeaderEnd, pBody, bodyLen) == 0);
+    }
+
+    TEST(HttpReqTest_testMergeDuplicateCookie)
+    {
+        const char pInput[] =
+        {
+            "POST / HTTP/1.1\r\n"
+            "Host: www.example.com\r\n"
+            "Cookie: a=1\r\n"
+            "Accept: */*\r\n"
+            "cookie: b=2; c=3\r\n"
+            "Cookie: \r\n"
+            "Cookie: litespeed_role=x\r\n"
+            "Content-Length: 4\r\n"
+            "\r\n"
+            "body"
+        };
+        const char *pExpected = "a=1; b=2; c=3; litespeed_role=x";
+
+        HttpReqTst req;
+        req.appendLogId("testMergeDuplicateCookie");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK(0 == req.append(pInput, strlen(pInput)));
+        checkMergedCookies(req, pExpected, "body");
+
+        CHECK(req.getCookie("a", 1) != NULL);
+        CHECK(req.getCookie("c", 1) != NULL);
+        cookieval_t *pCookie = req.getCookie("litespeed_role", 14);
+        CHECK(pCookie != NULL);
+        if (pCookie)
+            CHECK(pCookie->valLen == 1);
+
+        HttpReqTst req2;
+        req2.appendLogId("testMergeDuplicateCookieByByte");
+        req2.reset(0);
+        req2.setVHost((HttpVHost *)1);
+        int ret = 1;
+        for (const char *p = pInput, *pEnd = pInput + strlen(pInput);
+             p < pEnd && ret == 1; ++p)
+            ret = req2.append(p, 1);
+        CHECK(0 == ret);
+        // Byte-wise feeding stops at the header end, before the body.
+        checkMergedCookies(req2, pExpected, "");
+    }
+
+    TEST(HttpReqTest_testMergeDuplicateCookieEmptyFirst)
+    {
+        const char pInput[] =
+        {
+            "GET / HTTP/1.1\r\n"
+            "Cookie:\r\n"
+            "Host: www.example.com\r\n"
+            "Cookie: a=1\r\n"
+            "\r\n"
+        };
+        HttpReqTst req;
+        req.appendLogId("testMergeDuplicateCookieEmptyFirst");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK(0 == req.append(pInput, strlen(pInput)));
+        checkMergedCookies(req, "a=1", "");
+        CHECK(req.getCookie("a", 1) != NULL);
+    }
+
+    TEST(HttpReqTest_cookieValueLengthBoundaries)
+    {
+        const std::string prefix = "GET / HTTP/1.1\r\nHost: example.com\r\n";
+        for (int length = 65535; length <= 65536; ++length)
+        {
+            const std::string value = "a=" + std::string(length - 2, 'x');
+            const std::string requests[] =
+            {
+                prefix + "Cookie: " + value + "\r\n\r\n",
+                prefix + "Cookie: " + value + "\r\nCookie: b=2\r\n\r\n",
+                prefix + "Cookie: b=2\r\nCookie: " + value + "\r\n\r\n"
+            };
+            for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+            {
+                HttpReqTst req;
+                req.setVHost((HttpVHost *)1);
+                CHECK_EQUAL(length == 65535 && i == 0 ? 0 : SC_400,
+                            req.append(requests[i].data(), requests[i].size()));
+            }
+
+            const std::string first = "a=" + std::string(30000, 'x');
+            const std::string second = "b="
+                + std::string(length - first.size() - 4, 'y');
+            const std::string request = prefix + "Cookie: " + first
+                + "\r\nCookie: " + second + "\r\n\r\n";
+            HttpReqTst req;
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(length == 65535 ? 0 : SC_400,
+                        req.append(request.data(), request.size()));
+            if (length == 65535)
+                checkMergedCookies(req, (first + "; " + second).c_str(), "");
+        }
+    }
+
+    TEST(HttpReqTest_compactCookieHeadersAndPreserveOffsets)
+    {
+        const char *requestLines[] =
+        {
+            "POST /upload?q=1 HTTP/1.1\r\n",
+            "POST http://example.com/upload?q=1 HTTP/1.1\r\n"
+        };
+        const std::string first = "a=" + std::string(6000, 'x');
+        const std::string second = "b=" + std::string(6000, 'y');
+        const std::string merged = first + "; " + second;
+        const std::string middle = "Host: example.com\r\nAccept: */*\r\n"
+                                   "X-Before: one\r\n";
+        const std::string last = "X-Real-IP: 192.0.2.1\r\n"
+                                 "Content-Length: 4\r\nX-After: two\r\n";
+        const std::string next = "GET /next HTTP/1.1\r\nHost: next.example\r\n"
+                                 "Cookie: c=3\r\n\r\n";
+        for (unsigned i = 0; i < sizeof(requestLines) / sizeof(requestLines[0]); ++i)
+        {
+            const std::string input = std::string(requestLines[i]) + "Cookie:\t"
+                + first + " \t\r\n" + middle + "cookie: " + second
+                + "\r\nCookie:\t \r\n" + last + "\r\nbody" + next;
+            const std::string expected = std::string(requestLines[i]) + middle
+                + last + "Cookie: " + merged + "\r\n\r\n";
+            HttpReqTst req;
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(input.data(), input.size()));
+            checkMergedCookies(req, merged.c_str(), ("body" + next).c_str());
+            CHECK_EQUAL(expected, std::string(req.getOrgReqLine(),
+                                              req.getHttpHeaderLen()));
+            CHECK_EQUAL("example.com", std::string(req.getHostStr(),
+                                                   req.getHostStrLen()));
+            CHECK_EQUAL("*/*", std::string(req.getHeader(HttpHeader::H_ACCEPT),
+                                           req.getHeaderLen(HttpHeader::H_ACCEPT)));
+            CHECK_EQUAL(4, req.getContentLength());
+            int len = 0;
+            const char *value = req.getHeader("X-Before", 8, len);
+            CHECK(value != NULL);
+            if (value)
+                CHECK_EQUAL("one", std::string(value, len));
+            value = req.getHeader("X-After", 7, len);
+            CHECK(value != NULL);
+            if (value)
+                CHECK_EQUAL("two", std::string(value, len));
+            char name[20];
+            value = req.getCfRealIpHeader(name, len);
+            CHECK(value != NULL);
+            if (value)
+            {
+                CHECK_EQUAL("X-Real-IP", name);
+                CHECK_EQUAL("192.0.2.1", std::string(value, len));
+            }
+
+            HttpReqTst reparsed;
+            reparsed.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, reparsed.append(req.getOrgReqLine(),
+                                           req.getHttpHeaderLen()));
+            checkMergedCookies(reparsed, merged.c_str(), "");
+            req.pendingDataProcessed(4);
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.processHeader());
+            CHECK_EQUAL("c=3", std::string(req.getHeader(HttpHeader::H_COOKIE),
+                                           req.getHeaderLen(HttpHeader::H_COOKIE)));
+            CHECK_EQUAL(0, req.pendingHeaderDataLen());
+        }
+    }
+
+    TEST(HttpReqTest_compactEmptyCookiesAndUpgrade)
+    {
+        const char input[] =
+            "GET / HTTP/1.1\r\nCookie:\r\nUpgrade: h2c\r\n"
+            "Cookie: \t\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\n"
+            "HTTP2-Settings: AAMAAABk\r\n\r\n";
+        HttpReqTst req;
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(input, sizeof(input) - 1));
+        checkMergedCookies(req, "", "");
+        CHECK(req.isHttp2Upgrade());
+        int len = 0;
+        const char *settings = req.getHttp2Settings(len);
+        CHECK(settings != NULL);
+        if (settings)
+            CHECK_EQUAL("AAMAAABk", std::string(settings, len));
+        CHECK(req.getHttpHeaderLen() < (int)sizeof(input) - 1);
     }
 
     TEST(HttpReqTest_testParseHeader3)
@@ -875,6 +1299,43 @@ SUITE(HttpReqTest)
         CHECK(line != NULL);
         CHECK_EQUAL((int)sizeof(expected) - 1, len);
         CHECK_EQUAL(0, memcmp(expected, line, len));
+    }
+
+    TEST(HttpReqTest_parseRedirectLoopTargetsWithinBounds)
+    {
+        const char request[] =
+            "GET /same?key=value HTTP/1.1\r\n"
+            "Host: example.com\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("parseRedirectLoopTargetsWithinBounds");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        CHECK_EQUAL(0, req.detectLoopRedirect("http", 4, NULL, 0, 0));
+        CHECK_EQUAL(0, req.detectLoopRedirect("httpexample.com/same", 20,
+                                              "key=value", 9, 0));
+        CHECK_EQUAL(0, req.detectLoopRedirect("http://example.com", 18,
+                                              "key=value", 9, 0));
+        CHECK_EQUAL(1, req.detectLoopRedirect("http://example.com/same", 23,
+                                              "key=value", 9, 0));
+    }
+
+    TEST(HttpReqTest_compareSubrequestLoopTargetsByCandidateLength)
+    {
+        const char request[] =
+            "GET /same HTTP/1.1\r\n"
+            "Host: example.com\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("compareSubrequestLoopTargetsByCandidateLength");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        CHECK_EQUAL(0, req.detectLoopRedirect(1, "/same-extra", 11,
+                                              NULL, 0));
+        CHECK_EQUAL(SC_500,
+                    req.detectLoopRedirect(1, "/same", 5, NULL, 0));
     }
 
     TEST(HttpReqTest_parseAbsoluteTargetPathAfterShortAuthority)
@@ -1713,6 +2174,646 @@ SUITE(HttpReqTest)
         CHECK_EQUAL("/errors/%252e%252e/secret", req.getLocation());
     }
 
+    TEST(HttpReqTest_dropIndexedHopByHopHeaders)
+    {
+        const char *pInput =
+            "GET / HTTP/1.1\r\n"
+            "Host: www.example.com\r\n"
+            "Connection: keep-alive\r\n"
+            "Keep-Alive: timeout=5\r\n"
+            "TE: trailers\r\n"
+            "Trailer: Digest\r\n"
+            "Upgrade: other\r\n"
+            "\r\n";
+        const int headers[] =
+        {
+            HttpHeader::H_CONNECTION,
+            HttpHeader::H_KEEP_ALIVE
+        };
+        const char *unknownHeaders[] = { "TE", "Trailer", "Upgrade" };
+        HttpReqTst req;
+        req.appendLogId("dropIndexedHopByHopHeaders");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK(0 == req.append(pInput, strlen(pInput)));
+
+        for (unsigned int i = 0; i < sizeof(headers) / sizeof(headers[0]); ++i)
+        {
+            CHECK(req.isHeaderSet(headers[i]));
+            req.dropReqHeader(headers[i]);
+            CHECK(!req.isHeaderSet(headers[i]));
+            CHECK_EQUAL(0, req.getHeaderLen(headers[i]));
+        }
+        for (unsigned int i = 0;
+             i < sizeof(unknownHeaders) / sizeof(unknownHeaders[0]); ++i)
+        {
+            int len;
+            CHECK(req.getHeader(unknownHeaders[i], strlen(unknownHeaders[i]),
+                                len) != NULL);
+            req.dropUnknownReqHeader(unknownHeaders[i],
+                                     strlen(unknownHeaders[i]));
+            CHECK(req.getHeader(unknownHeaders[i], strlen(unknownHeaders[i]),
+                                len) == NULL);
+        }
+    }
+
+    TEST(HttpReqTest_dropConnectionNominatedHeaders)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: www.example.com\r\n"
+            "Connection: Authorization\r\n"
+            "Connection: X-Hop\r\n"
+            "Authorization: secret\r\n"
+            "X-Hop: private\r\n"
+            "X-End-To-End: public\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("dropConnectionNominatedHeaders");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        CHECK_EQUAL(0, req.dropConnectionHeaders());
+        CHECK(!req.isHeaderSet(HttpHeader::H_CONNECTION));
+        CHECK(!req.isHeaderSet(HttpHeader::H_AUTHORIZATION));
+        int len;
+        CHECK(NULL == req.getHeader("Connection", 10, len));
+        CHECK(NULL == req.getHeader("X-Hop", 5, len));
+        CHECK(NULL != req.getHeader("X-End-To-End", 12, len));
+    }
+
+    TEST(HttpReqTest_dropConnectionNominatedUnpackedIndexedHeader)
+    {
+        HttpReqTst req;
+        req.appendLogId("dropConnectionNominatedUnpackedIndexedHeader");
+        req.reset(0);
+        UnpackedHeaders *headers = new UnpackedHeaders();
+        UpkdHdrBuilder builder(headers, false);
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":method", 7,
+                                                 "GET", 3));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":scheme", 7,
+                                                 "https", 5));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":authority", 10,
+                                                 "example.com", 11));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":path", 5,
+                                                 "/", 1));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, "expires", 7,
+                                                 "tomorrow", 8,
+                                                 LSHPACK_HDR_EXPIRES));
+        CHECK(LSXPACK_OK == builder.end());
+        headers = builder.retrieveHeaders();
+
+        CHECK_EQUAL(0, req.processUnpackedHeaders(headers));
+        CHECK(req.isHeaderSet(HttpHeader::H_EXPIRES));
+
+        HttpHeaderOps ops;
+        HeaderOp *pSet = ops.append(HttpHeader::H_CONNECTION,
+                                    "Connection", 10, "Expires", 7,
+                                    LSI_HEADER_SET, 1);
+        CHECK(pSet != NULL);
+        req.applyOp(NULL, pSet);
+        CHECK_EQUAL(0, req.dropConnectionHeaders());
+        CHECK(!req.isHeaderSet(HttpHeader::H_EXPIRES));
+        CHECK(!req.isHeaderSet(HttpHeader::H_CONNECTION));
+    }
+
+    TEST(HttpReqTest_rejectUnsafeConnectionOptions)
+    {
+        const char *requests[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Host\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Content-Length\r\nContent-Length: 0\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: bad option\r\n\r\n"
+        };
+        for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("rejectUnsafeConnectionOptions");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_400, req.append(requests[i], strlen(requests[i])));
+        }
+    }
+
+    TEST(HttpReqTest_dropRepeatedForwardedForFields)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.test\r\n"
+            "X-Forwarded-For: 192.0.2.1\r\n"
+            "X-Forwarded-For: 198.51.100.2\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        int valueLen;
+        CHECK(req.getHeader("X-Forwarded-For", 15, valueLen) != NULL);
+        req.dropUnknownReqHeader("X-Forwarded-For", 15);
+        CHECK(req.getHeader("X-Forwarded-For", 15, valueLen) == NULL);
+        CHECK_EQUAL(9, req.getHeaderLen(HttpHeader::H_X_FORWARDED_FOR));
+        CHECK_EQUAL(0, memcmp(req.getHeader(HttpHeader::H_X_FORWARDED_FOR),
+                              "192.0.2.1", 9));
+    }
+
+    TEST(HttpReqTest_dropRepeatedAcceptEncodingFields)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.test\r\n"
+            "Accept-Encoding: gzip\r\n"
+            "Accept-Encoding: br\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        int valueLen;
+        CHECK(req.getHeader("Accept-Encoding", 15, valueLen) != NULL);
+        req.dropUnknownReqHeader("Accept-Encoding", 15);
+        CHECK(req.getHeader("Accept-Encoding", 15, valueLen) == NULL);
+        CHECK_EQUAL(4, req.getHeaderLen(HttpHeader::H_ACC_ENCODING));
+        CHECK_EQUAL(0, memcmp(req.getHeader(HttpHeader::H_ACC_ENCODING),
+                              "gzip", 4));
+    }
+
+    TEST(HttpReqTest_dropAllProxyAuthorizationFields)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.test\r\n"
+            "Proxy-Authorization: Basic b25lOnR3bw==\r\n"
+            "Proxy-Authorization: Basic dHdvOnR3bw==\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+        int valueLen;
+        CHECK(NULL != req.getHeader("Proxy-Authorization", 19, valueLen));
+
+        req.dropReqHeader(HttpHeader::H_PROXY_AUTH);
+        req.dropUnknownReqHeader("Proxy-Authorization", 19);
+
+        CHECK(!req.isHeaderSet(HttpHeader::H_PROXY_AUTH));
+        CHECK(NULL == req.getHeader("Proxy-Authorization", 19, valueLen));
+    }
+
+    TEST(HttpReqTest_dropAllKeepAliveFields)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.test\r\n"
+            "Keep-Alive: timeout=5\r\n"
+            "Keep-Alive: max=100\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+        int valueLen;
+        CHECK(req.isHeaderSet(HttpHeader::H_KEEP_ALIVE));
+        CHECK(NULL != req.getHeader("Keep-Alive", 10, valueLen));
+
+        req.dropReqHeader(HttpHeader::H_KEEP_ALIVE);
+        req.dropUnknownReqHeader("Keep-Alive", 10);
+
+        CHECK(!req.isHeaderSet(HttpHeader::H_KEEP_ALIVE));
+        CHECK(NULL == req.getHeader("Keep-Alive", 10, valueLen));
+    }
+
+    TEST(HttpReqTest_rejectHttp1HeaderValueControls)
+    {
+        const unsigned char invalid[] = { 0, 1, '\r', 0x0b, 0x0c, 0x7f };
+        for (unsigned i = 0; i < sizeof(invalid); ++i)
+        {
+            char input[] =
+                "GET / HTTP/1.1\r\n"
+                "Host: example.com\r\n"
+                "X-Test: a?b\r\n"
+                "\r\n";
+            char *marker = strchr(input, '?');
+            *marker = invalid[i];
+            HttpReqTst req;
+            req.appendLogId("rejectHttp1HeaderValueControls");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_400, req.append(input, sizeof(input) - 1));
+        }
+
+        const char allowed[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "X-Test: a\tb\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("allowHttp1HeaderValueTab");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(allowed, sizeof(allowed) - 1));
+
+        const char *bareCrAtEdge[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "X-Test: \rvalue\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "X-Test: value\r\r\n\r\n"
+        };
+        for (unsigned i = 0;
+             i < sizeof(bareCrAtEdge) / sizeof(bareCrAtEdge[0]); ++i)
+        {
+            HttpReqTst edgeReq;
+            edgeReq.appendLogId("rejectHttp1HeaderEdgeCr");
+            edgeReq.reset(0);
+            edgeReq.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_400, edgeReq.append(bareCrAtEdge[i],
+                                               strlen(bareCrAtEdge[i])));
+        }
+    }
+
+    TEST(HttpReqTest_rejectFoldedRequestHeaders)
+    {
+        const char *requests[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "X-Test: one\r\n two\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: example.com\r\n"
+            "X-Test: one\r\n\tContent-Length: 4\r\n\r\ntest"
+        };
+        for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("rejectFoldedRequestHeaders");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_400, req.append(requests[i], strlen(requests[i])));
+        }
+    }
+
+    TEST(HttpReqTest_requireConnectionTokenForUpgrade)
+    {
+        const char *invalid[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Upgrade: websocket\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: keep-alive\r\nUpgrade: websocket\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Upgrade: h2c\r\n\r\n"
+        };
+        for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("requireConnectionTokenForUpgrade");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(invalid[i], strlen(invalid[i])));
+            CHECK(!req.isWebsocket());
+            CHECK(!req.isHttp2Upgrade());
+            int valueLen;
+            CHECK(req.getHeader("Upgrade", 7, valueLen) == NULL);
+        }
+
+        const char valid[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "Connection: keep-alive, Upgrade\r\n"
+            "Upgrade: websocket\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("acceptConnectionUpgradeToken");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(valid, sizeof(valid) - 1));
+        CHECK(req.isWebsocket());
+    }
+
+    TEST(HttpReqTest_declineIncompleteH2cUpgradeHeaders)
+    {
+        const char *invalid[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade\r\nUpgrade: h2c\r\n"
+            "HTTP2-Settings: AAMAAABk\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+            "HTTP2-Settings: AAMAAABk\r\n"
+            "HTTP2-Settings: AAQAAQAA\r\n\r\n"
+        };
+        for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("declineIncompleteH2cUpgradeHeaders");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(invalid[i], strlen(invalid[i])));
+            CHECK(!req.isHttp2Upgrade());
+            int settingsLen;
+            CHECK(req.getHttp2Settings(settingsLen) == NULL);
+            int upgradeLen;
+            CHECK(req.getHeader("Upgrade", 7, upgradeLen) == NULL);
+        }
+
+        const char valid[] =
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\n"
+            "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("acceptCompleteH2cUpgradeHeaders");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(valid, sizeof(valid) - 1));
+        CHECK(req.isHttp2Upgrade());
+        int settingsLen;
+        const char *settings = req.getHttp2Settings(settingsLen);
+        CHECK(settings != NULL);
+        CHECK_EQUAL(8, settingsLen);
+        CHECK_EQUAL(0, memcmp(settings, "AAMAAABk", settingsLen));
+    }
+
+    TEST(HttpReqTest_declineMalformedH2cSettings)
+    {
+        // Invalid alphabet, standard base64, truncated payload, ENABLE_PUSH=2.
+        const char *values[] = { "AAMAAAB!", "AAMAAAB+", "AAMA", "AAIAAAAC" };
+        for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i)
+        {
+            char request[256];
+            int len = snprintf(request, sizeof(request),
+                "GET / HTTP/1.1\r\nHost: example.com\r\n"
+                "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+                "HTTP2-Settings: %s\r\n\r\n", values[i]);
+            HttpReqTst req;
+            req.appendLogId("declineMalformedH2cSettings");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(request, len));
+            CHECK(!req.isHttp2Upgrade());
+            int settingsLen;
+            CHECK(req.getHttp2Settings(settingsLen) == NULL);
+        }
+    }
+
+    TEST(HttpReqTest_requireExactH2cUpgradeProtocol)
+    {
+        const char *requests[] =
+        {
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\n"
+            "Upgrade: h2c-evil\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\n"
+            "Upgrade: unsupported\r\nUpgrade: h2c-extra\r\n"
+            "HTTP2-Settings: AAMAAABk\r\n\r\n"
+        };
+        for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("requireExactH2cUpgradeProtocol");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(requests[i], strlen(requests[i])));
+            CHECK(!req.isHttp2Upgrade());
+        }
+    }
+
+    TEST(HttpReqTest_declineH2cUpgradeWithRequestBody)
+    {
+        const char *requests[] =
+        {
+            "POST / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+            "HTTP2-Settings: AAMAAABk\r\nContent-Length: 1\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+            "HTTP2-Settings: AAMAAABk\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+        };
+        for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+        {
+            HttpReqTst req;
+            req.appendLogId("declineH2cUpgradeWithRequestBody");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(0, req.append(requests[i], strlen(requests[i])));
+            CHECK(!req.isHttp2Upgrade());
+        }
+    }
+
+    TEST(HttpReqTest_parseConnectionTokens)
+    {
+        const char http11Close[] =
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: keep-alive, close\r\n\r\n";
+        HttpReqTst closeReq;
+        closeReq.appendLogId("parseHttp11CloseToken");
+        closeReq.reset(0);
+        closeReq.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, closeReq.append(http11Close, sizeof(http11Close) - 1));
+        CHECK(!closeReq.isKeepAlive());
+
+        const char http11Similar[] =
+            "GET / HTTP/1.1\r\nHost: example.com\r\n"
+            "Connection: close-enough\r\n\r\n";
+        HttpReqTst similarReq;
+        similarReq.appendLogId("parseHttp11SimilarToken");
+        similarReq.reset(0);
+        similarReq.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, similarReq.append(http11Similar,
+                                        sizeof(http11Similar) - 1));
+        CHECK(similarReq.isKeepAlive());
+
+        const char http10KeepAlive[] =
+            "GET / HTTP/1.0\r\nHost: example.com\r\n"
+            "Connection: other, keep-alive\r\n\r\n";
+        HttpReqTst keepReq;
+        keepReq.appendLogId("parseHttp10KeepAliveToken");
+        keepReq.reset(0);
+        keepReq.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, keepReq.append(http10KeepAlive,
+                                     sizeof(http10KeepAlive) - 1));
+        CHECK(keepReq.isKeepAlive());
+    }
+
+    TEST(HttpReqTest_validateAsciiHeaderNameTokens)
+    {
+        const unsigned char invalid[] = { 0x80, 0xff };
+        for (unsigned i = 0; i < sizeof(invalid); ++i)
+        {
+            char input[] =
+                "GET / HTTP/1.1\r\n"
+                "Host: example.com\r\n"
+                "?: value\r\n"
+                "\r\n";
+            *strchr(input, '?') = invalid[i];
+            HttpReqTst req;
+            req.appendLogId("rejectNonAsciiHeaderName");
+            req.reset(0);
+            req.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_400, req.append(input, sizeof(input) - 1));
+        }
+
+        const char valid[] =
+            "GET / HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "!#$%&'*+-.^_`|~: value\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("acceptAsciiHeaderNameTokens");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(valid, sizeof(valid) - 1));
+    }
+
+    TEST(HttpReqTest_dropDuplicateUnpackedIndexedHeaders)
+    {
+        HttpReqTst req;
+        req.appendLogId("dropDuplicateUnpackedIndexedHeaders");
+        req.reset(0);
+        UnpackedHeaders *headers = new UnpackedHeaders();
+        UpkdHdrBuilder builder(headers, false);
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":method", 7,
+                                                 "GET", 3));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":scheme", 7,
+                                                 "https", 5));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":authority", 10,
+                                                 "example.com", 11));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":path", 5,
+                                                 "/", 1));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, "max-forwards", 12,
+                                                 "one", 3,
+                                                 LSHPACK_HDR_MAX_FORWARDS));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, "max-forwards", 12,
+                                                 "two", 3,
+                                                 LSHPACK_HDR_MAX_FORWARDS));
+        CHECK(LSXPACK_OK == builder.end());
+        headers = builder.retrieveHeaders();
+
+        CHECK_EQUAL(0, req.processUnpackedHeaders(headers));
+        req.dropReqHeader(HttpHeader::H_MAX_FORWARDS);
+
+        int deleted = 0;
+        const lsxpack_header *header = headers->req_hdr_begin();
+        for (; header < headers->end(); ++header)
+            if (header->buf == LSXPACK_DEL)
+                ++deleted;
+        CHECK_EQUAL(2, deleted);
+    }
+
+    TEST(HttpReqTest_requireExactLocalAbsoluteUrlHost)
+    {
+        const char request[] =
+            "GET /base/page HTTP/1.1\r\n"
+            "Host: example.com:9443\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("requireExactLocalAbsoluteUrlHost");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        char output[64];
+        const char local[] = "https://example.com:8443/assets/app.js";
+        CHECK_EQUAL(14, req.toLocalAbsUrl(local, sizeof(local) - 1,
+                                          output, sizeof(output)));
+        CHECK_EQUAL("/assets/app.js", output);
+
+        const char prefixHost[] = "http://example/private";
+        CHECK_EQUAL(-1, req.toLocalAbsUrl(prefixHost,
+                                          sizeof(prefixHost) - 1,
+                                          output, sizeof(output)));
+        const char userInfo[] = "http://example.com@attacker.test/private";
+        CHECK_EQUAL(-1, req.toLocalAbsUrl(userInfo, sizeof(userInfo) - 1,
+                                          output, sizeof(output)));
+    }
+
+    TEST(HttpReqTest_consumeAndValidateExpectHeader)
+    {
+        const char *valid =
+            "POST / HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "Content-Length: 1\r\n"
+            "Expect: 100-continue\r\n"
+            "Expect: 100-Continue\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("consumeAndValidateExpectHeader");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(valid, strlen(valid)));
+        CHECK(req.getContextState(EXPECT_100));
+        CHECK(!req.isHeaderSet(HttpHeader::H_EXPECT));
+        int len;
+        CHECK(req.getHeader("Expect", 6, len) == NULL);
+
+        const char *invalidValues[] = { "100", "100-continue, other", "x" };
+        for (unsigned i = 0;
+             i < sizeof(invalidValues) / sizeof(invalidValues[0]); ++i)
+        {
+            char input[256];
+            int inputLen = snprintf(input, sizeof(input),
+                "POST / HTTP/1.1\r\nHost: example.com\r\n"
+                "Content-Length: 1\r\nExpect: %s\r\n\r\n",
+                invalidValues[i]);
+            HttpReqTst invalidReq;
+            invalidReq.appendLogId("rejectInvalidExpectHeader");
+            invalidReq.reset(0);
+            invalidReq.setVHost((HttpVHost *)1);
+            CHECK_EQUAL(SC_417, invalidReq.append(input, inputLen));
+        }
+    }
+
+    TEST(HttpReqTest_ignoreEmptyExpectHeader)
+    {
+        const char request[] =
+            "POST / HTTP/1.1\r\nHost: example.com\r\n"
+            "Content-Length: 0\r\nExpect: \t\r\n\r\n";
+        HttpReqTst req;
+        req.reset(0);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+        CHECK(!req.getContextState(EXPECT_100));
+        CHECK(!req.isHeaderSet(HttpHeader::H_EXPECT));
+    }
+
+    TEST(HttpReqTest_consumeUnpackedExpectHeader)
+    {
+        HttpReqTst req;
+        req.appendLogId("consumeUnpackedExpectHeader");
+        req.reset(0);
+        UnpackedHeaders *headers = new UnpackedHeaders();
+        UpkdHdrBuilder builder(headers, false);
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":method", 7,
+                                                 "POST", 4));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":scheme", 7,
+                                                 "https", 5));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":authority", 10,
+                                                 "example.com", 11));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, ":path", 5,
+                                                 "/", 1));
+        CHECK(LSXPACK_OK == addUnpackedReqHeader(builder, "expect", 6,
+                                                 "100-continue", 12,
+                                                 LSHPACK_HDR_EXPECT));
+        CHECK(LSXPACK_OK == builder.end());
+        headers = builder.retrieveHeaders();
+
+        CHECK_EQUAL(0, req.processUnpackedHeaders(headers));
+        CHECK(req.getContextState(EXPECT_100));
+        CHECK(!req.isHeaderSet(HttpHeader::H_EXPECT));
+        int deleted = 0;
+        const lsxpack_header *header = headers->req_hdr_begin();
+        for (; header < headers->end(); ++header)
+            if (header->buf == LSXPACK_DEL)
+                ++deleted;
+        CHECK_EQUAL(1, deleted);
+    }
+
     TEST(HttpReqTest_dropUrlStaticFileCacheOnRedirect)
     {
         //Declared before the vhost, which drops its reference on destruction.
@@ -1745,6 +2846,302 @@ SUITE(HttpReqTest)
                     req.getUrlStaticFileCacheKeyLen());
         req.checkUrlStaicFileCache();
         CHECK(req.getUrlStaticFileData() == NULL);
+    }
+
+    TEST(HttpReqTest_checkSymlinksHiddenByAutoContext)
+    {
+        char base[] = "/tmp/ols-auto-context-XXXXXX";
+        if (!mkdtemp(base))
+        {
+            CHECK(false);
+            return;
+        }
+
+        //base/vh is the vhost root and base/vh/root the document root;
+        //base/outside and base/vh-escape are beyond the vhost root.
+        char vhDir[PATH_MAX];
+        char root[PATH_MAX];
+        char trustedRoot[PATH_MAX];
+        char outside[PATH_MAX];
+        char vhPrivate[PATH_MAX];
+        char prefixOutside[PATH_MAX];
+        char staticDir[PATH_MAX];
+        char imageDir[PATH_MAX];
+        char path[PATH_MAX];
+        snprintf(vhDir, sizeof(vhDir), "%s/vh", base);
+        snprintf(root, sizeof(root), "%s/root", vhDir);
+        snprintf(trustedRoot, sizeof(trustedRoot), "%s/trusted", vhDir);
+        snprintf(outside, sizeof(outside), "%s/outside", base);
+        snprintf(vhPrivate, sizeof(vhPrivate), "%s/vh-private", vhDir);
+        snprintf(prefixOutside, sizeof(prefixOutside), "%s/vh-escape", base);
+        snprintf(staticDir, sizeof(staticDir), "%s/static", root);
+        snprintf(imageDir, sizeof(imageDir), "%s/img", root);
+        CHECK_EQUAL(0, mkdir(vhDir, 0700));
+        CHECK_EQUAL(0, mkdir(root, 0700));
+        CHECK_EQUAL(0, mkdir(outside, 0700));
+        CHECK_EQUAL(0, mkdir(vhPrivate, 0700));
+        CHECK_EQUAL(0, mkdir(prefixOutside, 0700));
+        CHECK_EQUAL(0, mkdir(staticDir, 0700));
+        CHECK_EQUAL(0, mkdir(imageDir, 0700));
+        CHECK_EQUAL(0, symlink("root", trustedRoot));
+
+        snprintf(path, sizeof(path), "%s/marker", outside);
+        CHECK_EQUAL(0, writeTestFile(path, "outside\n"));
+        snprintf(path, sizeof(path), "%s/regular", root);
+        CHECK_EQUAL(0, writeTestFile(path, "regular\n"));
+        snprintf(path, sizeof(path), "%s/link", root);
+        CHECK_EQUAL(0, symlink(outside, path));
+        snprintf(path, sizeof(path), "%s/direct", root);
+        char target[PATH_MAX];
+        snprintf(target, sizeof(target), "%s/marker", outside);
+        CHECK_EQUAL(0, symlink(target, path));
+        snprintf(path, sizeof(path), "%s/marker", vhPrivate);
+        CHECK_EQUAL(0, writeTestFile(path, "vhost private\n"));
+        snprintf(path, sizeof(path), "%s/vh-link", root);
+        CHECK_EQUAL(0, symlink(vhPrivate, path));
+        snprintf(path, sizeof(path), "%s/marker", prefixOutside);
+        CHECK_EQUAL(0, writeTestFile(path, "prefix outside\n"));
+        snprintf(path, sizeof(path), "%s/prefix-link", root);
+        CHECK_EQUAL(0, symlink(prefixOutside, path));
+
+        snprintf(path, sizeof(path), "%s/swap", root);
+        CHECK_EQUAL(0, mkdir(path, 0700));
+        snprintf(path, sizeof(path), "%s/swap/marker", root);
+        CHECK_EQUAL(0, writeTestFile(path, "inside\n"));
+
+        snprintf(path, sizeof(path), "%s/inside", root);
+        CHECK_EQUAL(0, mkdir(path, 0700));
+        snprintf(path, sizeof(path), "%s/inside/marker", root);
+        CHECK_EQUAL(0, writeTestFile(path, "inside\n"));
+        snprintf(path, sizeof(path), "%s/inside-link", root);
+        CHECK_EQUAL(0, symlink("inside", path));
+        snprintf(path, sizeof(path), "%s/inside-absolute", root);
+        char insideTarget[PATH_MAX];
+        snprintf(insideTarget, sizeof(insideTarget), "%s/inside", root);
+        CHECK_EQUAL(0, symlink(insideTarget, path));
+        snprintf(path, sizeof(path), "%s/marker", imageDir);
+        CHECK_EQUAL(0, writeTestFile(path, "image\n"));
+        snprintf(path, sizeof(path), "%s/to-img", staticDir);
+        CHECK_EQUAL(0, symlink("../img", path));
+
+        char docRoot[PATH_MAX];
+        char vhRoot[PATH_MAX];
+        snprintf(docRoot, sizeof(docRoot), "%s/", trustedRoot);
+        snprintf(vhRoot, sizeof(vhRoot), "%s/", vhDir);
+        TestHttpMimeScope mimeScope;
+        HttpVHost vhost("auto-context-symlink-test");
+        CHECK_EQUAL(0, vhost.setDocRoot(docRoot));
+        vhost.setVhRoot(vhRoot);
+        CHECK_EQUAL(0, vhost.getRootContext().initMIME());
+        CHECK(vhost.addContext("/", HandlerType::HT_NULL,
+                               docRoot, NULL, 1) != NULL);
+        char staticRoot[PATH_MAX];
+        snprintf(staticRoot, sizeof(staticRoot), "%sstatic/", docRoot);
+        CHECK(vhost.addContext("/static/", HandlerType::HT_NULL,
+                               staticRoot, NULL, 1) != NULL);
+        vhost.contextInherit();
+        vhost.followSymLink(LS_NEVER_FOLLOW);
+        vhost.restrained(1);
+
+        //The configured document root is trusted even when it is a symlink.
+        CHECK_EQUAL(0, processStaticPath(vhost, "/regular"));
+        //A directory link is checked on both its first and cached requests.
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/link/marker"));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/link/marker"));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/direct"));
+
+        CHECK_EQUAL(0, processStaticPath(vhost, "/swap/marker"));
+        snprintf(path, sizeof(path), "%s/swap/marker", root);
+        CHECK_EQUAL(0, unlink(path));
+        snprintf(path, sizeof(path), "%s/swap", root);
+        CHECK_EQUAL(0, rmdir(path));
+        CHECK_EQUAL(0, symlink(outside, path));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/swap/marker"));
+
+        vhost.followSymLink(LS_ALWAYS_FOLLOW);
+        //A restrained vhost may link anywhere under its vhost root, but not
+        //beyond it, including to a sibling whose name has it as a prefix.
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/link/marker"));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/direct"));
+        CHECK_EQUAL(0, processStaticPath(vhost, "/vh-link/marker"));
+        CHECK_EQUAL(0, processStaticPath(vhost, "/vh-link/marker"));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/prefix-link/marker"));
+        CHECK_EQUAL(0, processStaticPath(vhost, "/inside-link/marker"));
+        CHECK_EQUAL(0, processStaticPath(vhost, "/inside-absolute/marker"));
+
+        vhost.followSymLink(LS_FOLLOW_OWNER);
+        //Absolute links beneath the document root require the checked-open
+        //fallback because RESOLVE_BENEATH reports EXDEV for them.
+        CHECK_EQUAL(0, processStaticPath(vhost, "/inside-absolute/marker"));
+        //An explicit context is not a narrower trust boundary than the
+        //document root used by the pathname check.
+        CHECK_EQUAL(0, processStaticPath(vhost, "/static/to-img/marker"));
+
+        snprintf(path, sizeof(path), "%s/to-img", staticDir);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/marker", imageDir);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/inside-absolute", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/inside-link", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/inside/marker", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/inside", root);
+        rmdir(path);
+        snprintf(path, sizeof(path), "%s/swap", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/direct", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/link", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/vh-link", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/prefix-link", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/regular", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/marker", outside);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/marker", vhPrivate);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/marker", prefixOutside);
+        unlink(path);
+        unlink(trustedRoot);
+        rmdir(vhPrivate);
+        rmdir(prefixOutside);
+        rmdir(staticDir);
+        rmdir(imageDir);
+        rmdir(outside);
+        rmdir(root);
+        rmdir(vhDir);
+        rmdir(base);
+    }
+
+
+    TEST(HttpReqTest_directoryIndexOpenIsBoundToCheckedFile)
+    {
+        char base[] = "/tmp/ols-dirindex-open-XXXXXX";
+        if (!mkdtemp(base))
+        {
+            CHECK(false);
+            return;
+        }
+
+        char root[PATH_MAX];
+        char requestDir[PATH_MAX];
+        char pivot[PATH_MAX];
+        char pivotLink[PATH_MAX];
+        char outside[PATH_MAX];
+        char path[PATH_MAX];
+        snprintf(root, sizeof(root), "%s/root", base);
+        snprintf(requestDir, sizeof(requestDir), "%s/request", root);
+        snprintf(pivot, sizeof(pivot), "%s/pivot", requestDir);
+        snprintf(pivotLink, sizeof(pivotLink), "%s/pivot-link", requestDir);
+        snprintf(outside, sizeof(outside), "%s/outside", base);
+        CHECK_EQUAL(0, mkdir(root, 0700));
+        CHECK_EQUAL(0, mkdir(requestDir, 0700));
+        CHECK_EQUAL(0, mkdir(pivot, 0700));
+        CHECK_EQUAL(0, mkdir(outside, 0700));
+
+        snprintf(path, sizeof(path), "%s/marker", pivot);
+        CHECK_EQUAL(0, writeTestFile(path, "inside\n"));
+        snprintf(path, sizeof(path), "%s/marker", outside);
+        CHECK_EQUAL(0, writeTestFile(path, "outside\n"));
+        CHECK_EQUAL(0, symlink(outside, pivotLink));
+
+        char docRoot[PATH_MAX];
+        snprintf(docRoot, sizeof(docRoot), "%s/", root);
+        TestHttpMimeScope mimeScope;
+        HttpVHost vhost("directory-index-open-test");
+        CHECK_EQUAL(0, vhost.setDocRoot(docRoot));
+        vhost.setVhRoot(docRoot);
+        CHECK_EQUAL(0, vhost.getRootContext().initMIME());
+        HttpContext *context = vhost.addContext("/", HandlerType::HT_NULL,
+                                                docRoot, NULL, 1);
+        CHECK(context != NULL);
+        if (context)
+            context->addDirIndexes("pivot/marker");
+        vhost.contextInherit();
+        vhost.followSymLink(LS_ALWAYS_FOLLOW);
+        vhost.restrained(1);
+
+        int fd = -1;
+        CHECK_EQUAL(0, processStaticPathFd(vhost, "/request/", &fd));
+        CHECK(fd != -1);
+        if (fd != -1)
+        {
+            char data[16];
+            int len = read(fd, data, sizeof(data));
+            CHECK_EQUAL(7, len);
+            CHECK(memcmp(data, "inside\n", 7) == 0);
+            close(fd);
+        }
+
+#if defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE 2
+#endif
+        pid_t child = fork();
+        CHECK(child != -1);
+        if (child == 0)
+        {
+            for (;;)
+                syscall(SYS_renameat2, AT_FDCWD, pivot, AT_FDCWD, pivotLink,
+                        RENAME_EXCHANGE);
+        }
+        if (child > 0)
+        {
+            int badFile = 0;
+            int opened = 0;
+            for (int i = 0; i < 100; ++i)
+            {
+                fd = -1;
+                int ret = processStaticPathFd(vhost, "/request/", &fd);
+                if (ret == 0)
+                {
+                    ++opened;
+                    char data[16];
+                    int len = fd == -1 ? -1 : read(fd, data, sizeof(data));
+                    if (len != 7 || memcmp(data, "inside\n", 7) != 0)
+                        badFile = 1;
+                    if (fd != -1)
+                        close(fd);
+                }
+                else
+                    CHECK(ret == SC_403 || ret == SC_404);
+            }
+            kill(child, SIGTERM);
+            waitpid(child, NULL, 0);
+            CHECK(opened > 0);
+            CHECK_EQUAL(0, badFile);
+        }
+#endif
+
+        struct stat st;
+        const char *safeDir;
+        const char *linkPath;
+        CHECK_EQUAL(0, lstat(pivot, &st));
+        if (S_ISDIR(st.st_mode))
+        {
+            safeDir = pivot;
+            linkPath = pivotLink;
+        }
+        else
+        {
+            safeDir = pivotLink;
+            linkPath = pivot;
+        }
+        snprintf(path, sizeof(path), "%s/marker", safeDir);
+        unlink(path);
+        rmdir(safeDir);
+        unlink(linkPath);
+        snprintf(path, sizeof(path), "%s/marker", outside);
+        unlink(path);
+        rmdir(outside);
+        rmdir(requestDir);
+        rmdir(root);
+        rmdir(base);
     }
 }
 

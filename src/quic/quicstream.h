@@ -27,6 +27,8 @@
 
 struct lsquic_stream_ctx {
     lsquic_stream_t *m_pStream;
+    size_t m_qpackDecodedSize;
+    unsigned int m_qpackHeaderSets;
 };
 
 
@@ -58,7 +60,11 @@ public:
         , m_hasInformational(false)
         , m_headersPending(false)
         , m_finPending(false)
-    {   lsquic_stream_ctx_t::m_pStream = NULL;     }
+    {
+        lsquic_stream_ctx_t::m_pStream = NULL;
+        m_qpackDecodedSize = 0;
+        m_qpackHeaderSets = 0;
+    }
     ~QuicStream();
     int init(lsquic_stream_t *s);
     void setQuicStream(lsquic_stream_t *s)  {   m_pStream = s;  }

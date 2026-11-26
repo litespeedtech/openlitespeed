@@ -24,6 +24,7 @@
 #include <http/rewritemap.h>
 #include <http/httpheader.h>
 #include <http/httpstatuscode.h>
+#include <util/datetime.h>
 #include "unittest-cpp/UnitTest++.h"
 
 #include <fcntl.h>
@@ -32,6 +33,55 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+
+
+static void writeRewriteMap(const char *pPath, const char *pValue)
+{
+    FILE *fp = fopen(pPath, "w");
+    CHECK(fp != NULL);
+    if (fp)
+    {
+        fprintf(fp, "key %s\n", pValue);
+        fclose(fp);
+    }
+}
+
+
+TEST(RewriteMapCachesFileGeneration)
+{
+    const char *pPath = "rewritetest_generation.map";
+    const char *sources[] = { "txt:rewritetest_generation.map",
+                              "rnd:rewritetest_generation.map" };
+    time_t savedTime = DateTime::s_curTime;
+    DateTime::s_curTime = time(NULL);
+    for (unsigned int i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i)
+    {
+        writeRewriteMap(pPath, "old");
+        RewriteMap map;
+        CHECK_EQUAL(0, map.parseType_Source(sources[i]));
+        char value[32] = { 0 };
+        CHECK_EQUAL(3, map.lookup("key", 3, value, sizeof(value)));
+        CHECK_EQUAL(0, memcmp(value, "old", 3));
+
+        // Reuse the loaded map until the next stat tick, then reload it.
+        writeRewriteMap(pPath, "changed");
+        CHECK_EQUAL(3, map.lookup("key", 3, value, sizeof(value)));
+        CHECK_EQUAL(0, memcmp(value, "old", 3));
+        ++DateTime::s_curTime;
+        CHECK_EQUAL(7, map.lookup("key", 3, value, sizeof(value)));
+        CHECK_EQUAL(0, memcmp(value, "changed", 7));
+
+        unlink(pPath);
+        ++DateTime::s_curTime;
+        CHECK_EQUAL(LS_FAIL, map.lookup("key", 3, value, sizeof(value)));
+        writeRewriteMap(pPath, "restored");
+        ++DateTime::s_curTime;
+        CHECK_EQUAL(8, map.lookup("key", 3, value, sizeof(value)));
+        CHECK_EQUAL(0, memcmp(value, "restored", 8));
+        unlink(pPath);
+    }
+    DateTime::s_curTime = savedTime;
+}
 
 
 void testParseCond()

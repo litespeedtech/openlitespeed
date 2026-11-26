@@ -4,7 +4,7 @@
  * LiteSpeed Web Server Cache Manager
  *
  * @author    Michael Alegre
- * @copyright 2023-2025 LiteSpeed Technologies, Inc.
+ * @copyright 2023-2026 LiteSpeed Technologies, Inc.
  * @since     1.17
  * *******************************************
  */
@@ -33,15 +33,15 @@ class PluginUpgrader
      * https://developer.wordpress.org/reference/classes/wp_upgrader/__construct/
      *
      * @since 1.17
+     * @since 1.17.13.0  Drop the $skin type: PHP 8.4 deprecates
+     *     implicitly nullable types, and "?Type" needs PHP 7.1.
      *
      * @param \WP_Upgrader_Skin|null $skin
      *
-     * @noinspection PhpDeprecatedImplicitlyNullableParameterInspection
      * @noinspection PhpFullyQualifiedNameUsageInspection
      * @noinspection PhpUndefinedClassInspection
-     * @noinspection RedundantSuppression
      */
-    public function __construct( \WP_Upgrader_Skin $skin = null )
+    public function __construct( $skin = null )
     {
         /** @noinspection PhpUndefinedClassInspection */
         $this->pluginUpgrader = new \Plugin_Upgrader($skin);

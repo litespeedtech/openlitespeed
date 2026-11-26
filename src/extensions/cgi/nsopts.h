@@ -7,10 +7,31 @@
 
 #if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
 #ifdef __cplusplus
 extern "C"
 {
 #endif
+
+static inline FILE *ns_fopen_for_read(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd == -1)
+        return NULL;
+
+    FILE *fp = fdopen(fd, "r");
+    if (!fp)
+    {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+    }
+    return fp;
+}
 
 /**
  * @file nsopts.h
@@ -70,6 +91,9 @@ struct _SetupOp
 /* Files */
 #define NOSANDBOX_PGM_ONLY  "lshostexec"
 #define NOSANDBOX_TOP_FMT   "%s/lsns"
+#define NS_TEMPLATE_REQUIREMENT "it must be a root-owned regular file that " \
+    "is not group/other-writable, in a root-owned directory that is not " \
+    "group/other-writable, e.g. $SERVER_ROOT/lsns/conf"
 #define NOSANDBOX_PGM       NOSANDBOX_TOP_FMT "/bin/" NOSANDBOX_PGM_ONLY
 #define NOSANDBOX_DIR_FMT   NOSANDBOX_TOP_FMT "/conf"
 #define NOSANDBOX_CONF      NOSANDBOX_DIR_FMT "/hostexec.conf"
@@ -162,7 +186,8 @@ char *nosandbox_socket_file(char *file, int max)
 int nsnosandbox_socket_file_name(char *file_name, int max)
 {
     char file[512];
-    int fd = open(nosandbox_socket_file(file, sizeof(file)), O_RDONLY);
+    int fd = open(nosandbox_socket_file(file, sizeof(file)),
+                  O_RDONLY | O_NONBLOCK);
     if (fd == -1)
     {
         int err = errno;
@@ -210,7 +235,7 @@ void ns_init_debug()
     //DEBUG_MESSAGE("Activating debugging on existence of /lsnsdebug\n");
     if (s_ns_debug && !s_ns_debug_file)
     {
-        FILE *files_name = fopen("/lsnsdebug", "r");
+        FILE *files_name = ns_fopen_for_read("/lsnsdebug");
         char filename[256];
         if (files_name && fgets(filename, sizeof(filename), files_name))
         {

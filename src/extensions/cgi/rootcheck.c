@@ -19,6 +19,9 @@
 #include "rootcheck.h"
 
 #include <errno.h>
+#include <grp.h>
+#include <limits.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +34,31 @@ static rootcheck_error_cb s_error_callback;
 void rootcheck_set_error_callback(rootcheck_error_cb callback)
 {
     s_error_callback = callback;
+}
+
+
+/* Use the account's supplementary groups when gid is its primary group.
+ * NSS lookup/initgroups failures fall back to gid alone; setgroups failure
+ * remains fatal so no groups inherited from the root process survive. */
+int rootcheck_set_account_groups(uid_t uid, gid_t gid)
+{
+    struct passwd pwd, *pw = NULL;
+    char buf[4096];
+    int lookup_rc;
+
+    lookup_rc = getpwuid_r(uid, &pwd, buf, sizeof(buf), &pw);
+    if (lookup_rc)
+        fprintf(stderr, "lscgid: getpwuid_r(%u): %s, using gid %u alone\n",
+                (unsigned)uid, strerror(lookup_rc), (unsigned)gid);
+    else if (pw && pw->pw_gid == gid)
+    {
+        if (initgroups(pw->pw_name, gid) == 0)
+            return 0;
+        fprintf(stderr, "lscgid: initgroups(%s, %u): %s, using gid %u "
+                "alone\n", pw->pw_name, (unsigned)gid, strerror(errno),
+                (unsigned)gid);
+    }
+    return setgroups(1, &gid);
 }
 
 
@@ -220,20 +248,183 @@ int check_root_protected_file(char *path)
 }
 
 
+static int copy_dir_is_root_protected(const struct stat *st)
+{
+    return S_ISDIR(st->st_mode) && st->st_uid == 0 &&
+           !(st->st_mode & (S_IWGRP | S_IWOTH));
+}
+
+
+#define COPY_WALK_MAX_LINKS 40
+
+/* Resolve an absolute copy source one component at a time.  Every directory
+ * traversed must be root-protected and every symlink followed root-owned.
+ * The final regular file may be service-owned, but not group/other-writable.
+ * Once those conditions hold, an unprivileged user cannot redirect the path;
+ * callers additionally compare the result with the fd they actually read. */
+static int walk_copy_source(const char *path, struct stat *final)
+{
+    char cur[PATH_MAX];
+    char rest[PATH_MAX];
+    char next[PATH_MAX];
+    char link[PATH_MAX];
+    struct stat st;
+    int links = 0;
+    char *p;
+
+    if (!path || *path != '/')
+    {
+        errno = EINVAL;
+        return root_path_error("lscgid: copy source is not absolute",
+                               (char *)(path ? path : "(null)"));
+    }
+    if (snprintf(rest, sizeof(rest), "%s", path) >= (int)sizeof(rest))
+    {
+        errno = ENAMETOOLONG;
+        return root_path_error("lscgid: copy source", (char *)path);
+    }
+    if (lstat("/", &st) == -1)
+        return root_path_error("lscgid: lstat() copy source directory", "/");
+    if (!copy_dir_is_root_protected(&st))
+        return root_path_denied(
+            "lscgid: copy source directory is not protected", "/");
+    strcpy(cur, "/");
+
+    p = rest;
+    while (1)
+    {
+        char *comp;
+        int last = 1;
+
+        while (*p == '/')
+            ++p;
+        if (!*p)
+            break;
+        comp = p;
+        while (*p && *p != '/')
+            ++p;
+        if (*p)
+        {
+            const char *q;
+            *p++ = 0;
+            q = p;
+            while (*q == '/')
+                ++q;
+            last = !*q;
+        }
+        if (!strcmp(comp, "."))
+            continue;
+        if (!strcmp(comp, ".."))
+        {
+            char *slash = strrchr(cur, '/');
+            if (slash && slash != cur)
+                *slash = 0;
+            else
+                strcpy(cur, "/");
+            if (last)
+            {
+                errno = EISDIR;
+                return root_path_denied(
+                    "lscgid: copy source is not a regular file", cur);
+            }
+            continue;
+        }
+        if (snprintf(next, sizeof(next), "%s%s%s", cur,
+                     strcmp(cur, "/") ? "/" : "", comp) >=
+            (int)sizeof(next))
+        {
+            errno = ENAMETOOLONG;
+            return root_path_error("lscgid: copy source", (char *)path);
+        }
+        if (lstat(next, &st) == -1)
+            return root_path_error("lscgid: lstat() copy source", next);
+
+        if (S_ISLNK(st.st_mode))
+        {
+            ssize_t len;
+            if (st.st_uid != 0)
+                return root_path_denied(
+                    "lscgid: copy source link is not owned by root", next);
+            if (++links > COPY_WALK_MAX_LINKS)
+            {
+                errno = ELOOP;
+                return root_path_error("lscgid: copy source", next);
+            }
+            len = readlink(next, link, sizeof(link) - 1);
+            if (len <= 0)
+                return root_path_error("lscgid: readlink() copy source", next);
+            link[len] = 0;
+            if (snprintf(next, sizeof(next), "%s%s%s", link, *p ? "/" : "",
+                         p) >= (int)sizeof(next))
+            {
+                errno = ENAMETOOLONG;
+                return root_path_error("lscgid: copy source", (char *)path);
+            }
+            strcpy(rest, next);
+            p = rest;
+            if (*link == '/')
+                strcpy(cur, "/");
+            continue;
+        }
+        if (!last)
+        {
+            if (!S_ISDIR(st.st_mode))
+            {
+                errno = ENOTDIR;
+                return root_path_error("lscgid: copy source", next);
+            }
+            if (!copy_dir_is_root_protected(&st))
+                return root_path_denied(
+                    "lscgid: copy source directory is not protected", next);
+            strcpy(cur, next);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode))
+            return root_path_denied(
+                "lscgid: copy source is not a regular file", next);
+        if (st.st_mode & (S_IWGRP | S_IWOTH))
+            return root_path_denied(
+                "lscgid: copy source is writable by non-root", next);
+        if (final)
+            *final = st;
+        return 0;
+    }
+    errno = EISDIR;
+    return root_path_denied("lscgid: copy source is not a regular file", cur);
+}
+
+
+/* Copy failures skip only that source, so keep them out of the request's
+ * client-error callback while retaining the stderr diagnostic. */
 int check_root_copy_source(char *path)
 {
-    /* Copied data may be maintained by a service account, for example the
-     * mail-owned /etc/exim.jail/<user>.conf files.  Check for a regular file
-     * with no group/other write access in a root-protected directory, but
-     * do not apply the executable/configuration file ownership policy.
-     * Also check symlink ownership and the target directory.  Copy callers
-     * treat policy failures as warnings and continue copying, so report the
-     * details to stderr without recording them as the request error. */
     rootcheck_error_cb saved = s_error_callback;
     int rc;
 
     s_error_callback = NULL;
-    rc = check_root_path(path, 1, 0);
+    rc = walk_copy_source(path, NULL);
+    s_error_callback = saved;
+    return rc;
+}
+
+
+int check_root_copy_source_fd(char *path, int fd)
+{
+    rootcheck_error_cb saved = s_error_callback;
+    struct stat walked, opened;
+    int rc;
+
+    s_error_callback = NULL;
+    rc = walk_copy_source(path, &walked);
+    if (!rc)
+    {
+        if (fstat(fd, &opened) == -1)
+            rc = root_path_error("lscgid: fstat() open copy source", path);
+        else if (opened.st_dev != walked.st_dev ||
+                 opened.st_ino != walked.st_ino)
+            rc = root_path_denied(
+                "lscgid: copy source changed while it was checked", path);
+    }
     s_error_callback = saved;
     return rc;
 }

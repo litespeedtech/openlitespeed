@@ -29,11 +29,13 @@ extern "C"
 typedef void (*rootcheck_error_cb)(char *operation, char *path);
 
 void rootcheck_set_error_callback(rootcheck_error_cb callback);
+int rootcheck_set_account_groups(uid_t uid, gid_t gid);
 int rootcheck_env_is_dangerous(const char *env);
 int check_root_executable(char *path);
 int check_root_exec_path(lscgid_t *cgi);
 int check_root_protected_file(char *path);
 int check_root_copy_source(char *path);
+int check_root_copy_source_fd(char *path, int fd);
 int check_root_protected_directory(char *path);
 
 #ifdef __cplusplus

@@ -7,6 +7,7 @@ endif()
 
 
 SET(http_STAT_SRCS
+   autoindex.cpp
    moduserdir.cpp
    contextnode.cpp
    phpconfig.cpp

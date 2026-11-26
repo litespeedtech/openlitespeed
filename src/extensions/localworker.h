@@ -24,6 +24,7 @@
 
 class PidList;
 class LocalWorkerConfig;
+struct stat;
 
 class RestartMarker
 {
@@ -68,9 +69,14 @@ class LocalWorker : public ExtWorker
     PidList            *m_pidListStop;
     RestartMarker      *m_pRestartMarker;
     DetachedProcess_t  *m_pDetached;
+    time_t              m_tmAppBindStart;
+    int                 m_usAppBindStart;
 
 
     void        moveToStopList();
+    int         prepareAppBindSocket(LocalWorkerConfig &config);
+    void        markAppBindStart();
+    int         appBindSocketReady(const char *path, struct stat *st) const;
 public:
     static time_t       s_tmRestartPhp;
 
@@ -93,6 +99,7 @@ public:
     int getfd() const               {   return m_fdApp;     }
 
     int selfManaged() const;
+    virtual int stillStartingApp() const;
 
     int runOnStartUp();
 
@@ -105,6 +112,7 @@ public:
     int addNewProcess();
 
     virtual void onTimer();
+    virtual int readyToConnect();
 
     int startWorker();
     void setRestartMarker(const char* path, int reset_me_path_pos);
@@ -116,18 +124,22 @@ public:
     void checkAndStopWorker();
 
     int openLockPidFile(const char *pSocketPath);
+    const char *getPidFileBase(char *buf, int len);
     bool detectBinaryChange();
     int processPid(int pid, const char * path);
 
 
     bool loadDetachedPid(int fd, DetachedPidInfo_t *detached_pid);
     void saveDetachedPid(int fd, DetachedPidInfo_t *detached_pid,
-                                    const char *path);
+                         const char *path, const struct stat *st = NULL);
     void removeOldDetachedSocket();
     void killOldDetachedInstance(DetachedPidInfo_t *detached_pid);
 
     int stopDetachedWorker();
-    int isDetachedAlreadyRunning();
+    int stopDetachedLocked(time_t startedBefore = 0);
+    int isDetachedAlreadyRunning(int fdLocked = -1);
+    void recordAppBindEarlyExit();
+    int  appBindStartBackoff(int fdLocked, uint32_t *earlyExits);
 
 
     // return 0    start in progress

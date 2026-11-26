@@ -44,12 +44,14 @@ HttpExtConnector::HttpExtConnector()
     : m_pSession(NULL)
     , m_pProcessor(NULL)
     , m_pWorker(NULL)
+    , m_respConnectionTokens(0)
     , m_iState(HEC_BEGIN_REQUEST)
     , m_iRespState(0)
     , m_iReqBodySent(0)
     , m_iRespBodyRcvd(0)
     , m_iRespContentLen(LSI_BODY_SIZE_UNKNOWN)
     , m_iRespHeaderSize(0)
+    , m_iClosedBeforeResp(0)
 {
 }
 
@@ -101,9 +103,35 @@ int HttpExtConnector::releaseProcessor()
 
 void HttpExtConnector::resetConnector()
 {
-    memset(&m_iState, 0, (char *)(&m_iRespHeaderSize + 1) - (char *)&m_iState);
+    memset(&m_iState, 0, (char *)(&m_iClosedBeforeResp + 1) - (char *)&m_iState);
     m_iRespContentLen = LSI_BODY_SIZE_UNKNOWN;
     m_respHeaderBuf.clear();
+    m_respConnectionTokens.clear();
+}
+
+
+int HttpExtConnector::addRespConnectionToken(const char *token, int len)
+{
+    if (m_respConnectionTokens.guarantee(len + 1) == -1)
+        return LS_FAIL;
+    m_respConnectionTokens.append_unsafe(token, len);
+    m_respConnectionTokens.append_unsafe('\0');
+    return LS_OK;
+}
+
+
+bool HttpExtConnector::isRespConnectionToken(const char *name, int len) const
+{
+    const char *token = m_respConnectionTokens.begin();
+    const char *end = m_respConnectionTokens.end();
+    while (token < end)
+    {
+        int tokenLen = strlen(token);
+        if (tokenLen == len && strncasecmp(token, name, len) == 0)
+            return true;
+        token += tokenLen + 1;
+    }
+    return false;
 }
 
 
@@ -478,6 +506,7 @@ int HttpExtConnector::process(HttpSession *pSession,
     setHttpSession(pSession);
     setAttempts(0);
     m_iRespHeaderSize = 0;
+    m_iClosedBeforeResp = 0;
     m_iRespContentLen = LSI_BODY_SIZE_UNKNOWN;
 
     if (pHandler->getType() == HandlerType::HT_LOADBALANCER)
@@ -673,13 +702,30 @@ int HttpExtConnector::onRead(HttpSession *pSession)
 
 bool HttpExtConnector::isRecoverable()
 {
-    if (m_iState & (HEC_ABORT_REQUEST | HEC_ERROR | HEC_FWD_RESP_BODY
-                    | HEC_REDIRECT))
+    if (!isResponsePending())
         return false;
-    //if ( m_iReqBodySent == 0 )
-    //    return true;
-    //HttpReq * pReq = getHttpSession()->getReq();
-    return true;
+    if (m_iState == HEC_BEGIN_REQUEST)
+        return true;
+
+    //A request already sent may have taken effect, so replaying it is only
+    //safe for idempotent methods. The exception is a pooled connection the
+    //backend closed before sending anything, e.g. an lsphp child that exited
+    //at its request limit while idle: the request most likely never ran.
+    if (m_iClosedBeforeResp)
+        return true;
+    const HttpReq *pReq = getHttpSession()->getReq();
+    switch (pReq->getMethod())
+    {
+    case HttpMethod::HTTP_OPTIONS:
+    case HttpMethod::HTTP_GET:
+    case HttpMethod::HTTP_HEAD:
+    case HttpMethod::HTTP_PUT:
+    case HttpMethod::HTTP_DELETE:
+    case HttpMethod::HTTP_TRACE:
+        return true;
+    default:
+        return false;
+    }
 }
 
 

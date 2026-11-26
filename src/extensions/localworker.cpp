@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -62,6 +63,8 @@ LocalWorker::LocalWorker(int type)
     , m_pidListStop(NULL)
     , m_pRestartMarker(NULL)
     , m_pDetached(NULL)
+    , m_tmAppBindStart(0)
+    , m_usAppBindStart(0)
 {
     m_pidList = new PidList();
     m_pidListStop = new PidList();
@@ -195,9 +198,125 @@ int LocalWorker::selfManaged() const
 {   return getConfig().getSelfManaged();    }
 
 
+#define APP_BIND_SOCKET_START_GRACE 30
+// Starts in a row that end before the application binds its socket (it exits,
+// or stays up without binding for the grace period) before starting it again
+// is held back, for 10 seconds doubling up to a minute.
+#define APP_BIND_EARLY_EXIT_MAX     3
+#define APP_BIND_BACKOFF_MIN        10
+#define APP_BIND_BACKOFF_MAX        60
+
+static int appBindBackoffSecs(uint32_t earlyExits)
+{
+    int secs = APP_BIND_BACKOFF_MIN;
+    while (earlyExits-- > APP_BIND_EARLY_EXIT_MAX && secs < APP_BIND_BACKOFF_MAX)
+        secs *= 2;
+    return (secs < APP_BIND_BACKOFF_MAX) ? secs : APP_BIND_BACKOFF_MAX;
+}
+
+static int getStatCtime(const struct stat *st, time_t *sec, long *nsec)
+{
+#if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
+    *sec = st->st_ctim.tv_sec;
+    *nsec = st->st_ctim.tv_nsec;
+    return 1;
+#elif defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) \
+    || defined(macintosh) || defined(__APPLE__) || defined(__APPLE_CC__)
+    *sec = st->st_ctimespec.tv_sec;
+    *nsec = st->st_ctimespec.tv_nsec;
+    return 1;
+#else
+    *sec = st->st_ctime;
+    *nsec = 0;
+    return 0;
+#endif
+}
+
+void LocalWorker::markAppBindStart()
+{
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) == -1)
+    {
+        m_tmAppBindStart = DateTime::s_curTime;
+        m_usAppBindStart = DateTime::s_curTimeUs;
+    }
+    else
+    {
+        m_tmAppBindStart = tv.tv_sec;
+        m_usAppBindStart = tv.tv_usec;
+    }
+}
+
+int LocalWorker::appBindSocketReady(const char *path, struct stat *st) const
+{
+    if (!path || nio_stat(path, st) == -1)
+        return 0;
+    if (!S_ISSOCK(st->st_mode))
+        return 0;
+
+    time_t sec;
+    long nsec;
+    int hasSubSecCtime = getStatCtime(st, &sec, &nsec);
+    if (sec > m_tmAppBindStart)
+        return 1;
+    if (sec < m_tmAppBindStart)
+        return 0;
+    if (!hasSubSecCtime || nsec == 0)
+        return 1;
+    return nsec > (long)m_usAppBindStart * 1000;
+}
+
+int LocalWorker::stillStartingApp() const
+{
+    if (!getConfig().getAppBindSocket() || m_tmAppBindStart == 0)
+        return 0;
+    if (DateTime::s_curTime - m_tmAppBindStart >= APP_BIND_SOCKET_START_GRACE)
+        return 0;
+    // Only keep waiting while the app process is actually alive; if it died,
+    // fall through to the normal restart path instead of stalling requests.
+    if (getConfig().isDetached())
+    {
+        if (!m_pDetached || m_pDetached->pid_info.pid < 0)
+            return 0;
+        if (m_pDetached->pid_info.pid == 0)
+            return 1; // async start in progress, pid not known yet
+        return (kill(m_pDetached->pid_info.pid, 0) == 0);
+    }
+    return (m_pidList && m_pidList->size() > 0);
+}
+
+
+// appBindSocket mode: the application bind()s the listening socket itself, so
+// LiteSpeed must not pre-bind it. Make sure the directory exists.
+// cannot remove socket as the socket may still in use.
+int LocalWorker::prepareAppBindSocket(LocalWorkerConfig &config)
+{
+    const GSockAddr &addr = config.getServerAddr();
+    if (addr.family() != PF_UNIX)
+        return 0;
+    const char *pPath = addr.getUnix();
+    if (!pPath || !*pPath)
+        return 0;
+    char achDir[4096];
+    lstrncpy(achDir, pPath, sizeof(achDir));
+    char *pSlash = strrchr(achDir, '/');
+    if (pSlash)
+    {
+        *pSlash = '\0';
+        // Create the per-uid directory so the app's socket can be created in it;
+        // lscgid (root, at spawn) then enforces the
+        // final owner (app uid), group (server worker gid) and set-gid mode.
+        // 0750 (not world-readable) for the brief window before lscgid runs.
+        mkdir(achDir, 0750);    // best-effort; may already exist
+    }
+    return 0;
+}
+
+
 int LocalWorker::runOnStartUp()
 {
-    if (getConfig().getRunOnStartUp())
+    if (getConfig().getRunOnStartUp()
+        && getConfig().getRunOnStartUp() != EXTAPP_RUNONSTART_DETACHED)
         return startEx();
     return 0;
 }
@@ -231,16 +350,62 @@ int LocalWorker::startOnDemond(int force)
     return startEx();
 }
 
+static int unlockClosePidFile(int fd);
+
+// Stop the detached instance this process last saw and remove its socket,
+// under the start lock.  Every server process runs the stop paths on its own
+// (connection errors, its own timer seeing a restart marker or binary change),
+// so the instance may be being started, or already replaced, by another one;
+// its new socket must not be removed then.  A restart request (restart marker,
+// server level PHP restart) passes its time as startedBefore: an instance
+// started at or after it already is the restarted one, whichever process
+// started it, and is kept.  Returns 1 if stopped, 0 if left alone.
+int LocalWorker::stopDetachedLocked(time_t startedBefore)
+{
+    // This process is starting it, and closing another descriptor of the pid
+    // file below would drop the lock that start holds.
+    if (m_pDetached->fd_pid_file != -1)
+        return 0;
+    int knownPid = m_pDetached->pid_info.pid;
+    // Busy means another process is starting it; any other failure (EMFILE,
+    // ...) leaves no way to tell, and stopping unlocked could remove a live
+    // socket, so leave it alone in both cases.
+    char pidBuf[4096];
+    int fd_pid_file = openLockPidFile(getPidFileBase(pidBuf, sizeof(pidBuf)));
+    if (fd_pid_file == -1)
+        return 0;
+    int stopped = 1;
+    if (isDetachedAlreadyRunning(fd_pid_file) == 1
+        && m_pDetached->pid_info.pid != knownPid)
+    {
+        LS_DBG_L("[%s] replaced by another process as pid: %d, keep it.",
+                 getName(), m_pDetached->pid_info.pid);
+        stopped = 0;
+    }
+    else if (startedBefore > 0 && m_pDetached->pid_info.pid > 0
+             && m_pDetached->pid_info.last_modify >= startedBefore)
+    {
+        LS_DBG_L("[%s] pid: %d started after the restart request, keep it.",
+                 getName(), m_pDetached->pid_info.pid);
+        stopped = 0;
+    }
+    else
+        killOldDetachedInstance(&m_pDetached->pid_info);
+    unlockClosePidFile(fd_pid_file);
+    return stopped;
+}
+
+
 int LocalWorker::stopDetachedWorker()
 {
     if (!getConfig().isDetached())
         return -1;
     if (!m_pDetached)
         return 0;
-    if (isDetachedAlreadyRunning())
-        killOldDetachedInstance(&m_pDetached->pid_info);
-    else
-        removeOldDetachedSocket();
+    // A connection error disproves the same-second "running" answer even
+    // when another process holds the lock and nothing is stopped here.
+    m_pDetached->last_check_time = 0;
+    stopDetachedLocked();
     setState(ST_NOTSTARTED);
     return 0;
 }
@@ -313,6 +478,32 @@ void LocalWorker::onTimer()
         restart();
     checkAndStopWorker();
 }
+
+
+int LocalWorker::readyToConnect()
+{
+    // appBindSocket detached apps bind their listening socket asynchronously, so
+    // there is nothing to connect to until the app comes up. The "waiting" state
+    // is simply "pid file still held open with the socket inode not yet recorded"
+    // (fd_pid_file != -1 && inode == 0); finalize clears it. That is a cheap field
+    // check, so getConn() can call this on every request without cost once the
+    // app is up.
+    if (!getConfig().getAppBindSocket() || !getConfig().isDetached()
+        || !m_pDetached || m_pDetached->fd_pid_file == -1
+        || m_pDetached->pid_info.inode != 0)
+        return 1;
+    // Still waiting. isDetachedAlreadyRunning() self-throttles the stat + kill
+    // probe to once per second (via last_check_time); it finalizes the pid file
+    // the moment the socket appears (clearing the waiting state above) or fails
+    // fast if the app died first.
+    if (isDetachedAlreadyRunning() != 2)  // 2 == still starting
+        return 1;
+    // Keep the request queued during the startup grace window; once it expires an
+    // app that stayed alive but never bound falls through to the normal
+    // connect-failure restart path. Cheap time check, no syscall.
+    return DateTime::s_curTime - m_tmAppBindStart >= APP_BIND_SOCKET_START_GRACE;
+}
+
 
 int LocalWorker::tryRestart()
 {
@@ -605,7 +796,23 @@ int LocalWorker::startWorker()
 //                config.getName(), config.getCommand());
 //        return LS_FAIL;
 //    }
-    if (fd < 0)
+    int instances = config.getInstances();
+    int cur_instances = getCurInstances();
+    int new_instances = getConnPool().getTotalConns() + 2 - cur_instances;
+    if (new_instances <= 0)
+        new_instances = 1;
+    if (instances < new_instances + cur_instances)
+        new_instances = instances - cur_instances;
+    if (new_instances <= 0)
+        return 0;
+    if (config.getAppBindSocket())
+    {
+        // The app creates/binds the listening socket itself; LiteSpeed only
+        // connects to it by path. Do not pre-bind the socket here.
+        prepareAppBindSocket(config);
+        markAppBindStart();
+    }
+    else if (fd < 0)
     {
         fd = ExtWorker::startServerSock(&config, config.getBackLog());
         if (fd != -1)
@@ -621,15 +828,13 @@ int LocalWorker::startWorker()
         else
             return LS_FAIL;
     }
-    int instances = config.getInstances();
-    int cur_instances = getCurInstances();
-    int new_instances = getConnPool().getTotalConns() + 2 - cur_instances;
-    if (new_instances <= 0)
-        new_instances = 1;
-    if (instances < new_instances + cur_instances)
-        new_instances = instances - cur_instances;
-    if (new_instances <= 0)
-        return 0;
+    int devnull = -1;
+    if (config.getAppBindSocket())
+    {
+        // The child must not inherit a listening socket on fd 0 in this mode.
+        devnull = open("/dev/null", O_RDWR);
+        fd = devnull;
+    }
     int i;
     for (i = 0; i < new_instances; ++i)
     {
@@ -647,6 +852,8 @@ int LocalWorker::startWorker()
             break;
         }
     }
+    if (devnull >= 0)
+        close(devnull);
     return (i == 0) ? LS_FAIL : LS_OK;
 }
 
@@ -732,10 +939,17 @@ bool LocalWorker::serverLevelRestartPhp()
 void LocalWorker::checkAndStopWorker()
 {
     int s = 0;
+    // Every server process sees the restart request on its own timer, the
+    // first one restarts the application; the others must not stop the
+    // instance it started, see stopDetachedLocked().
+    time_t startedBefore = 0;
     if (getState() == ST_GOOD && m_pRestartMarker)
     {
-        if (m_pRestartMarker->checkRestart(DateTime::s_curTime)
-            || serverLevelRestartPhp())
+        if (m_pRestartMarker->checkRestart(DateTime::s_curTime))
+            startedBefore = m_pRestartMarker->getLastReset();
+        else if (serverLevelRestartPhp())
+            startedBefore = s_tmRestartPhp;
+        if (startedBefore)
         {
             LS_INFO("[%s] detect restart request, stopping ...", getName());
             s = 1;
@@ -766,12 +980,13 @@ void LocalWorker::checkAndStopWorker()
     }
     if (getConfig().isDetached())
     {
-        if (s == 2 ||
-            (m_pDetached && m_pDetached->pid_info.pid > 0
-            && DateTime::s_curTime - m_pDetached->last_stop_time > 60))
+        if (m_pDetached && (s == 2 ||
+            (m_pDetached->pid_info.pid > 0
+            && DateTime::s_curTime - m_pDetached->last_stop_time > 60)))
         {
             m_pDetached->last_stop_time = DateTime::s_curTime;
-            killOldDetachedInstance(&m_pDetached->pid_info);
+            // Binary change and force stop replace whatever runs now.
+            stopDetachedLocked(s == 2 ? 0 : startedBefore);
         }
     }
     else
@@ -807,12 +1022,45 @@ static int lockFile(int fd, short lockType)
 }
 
 
+// Path the detached pid lock file is based on (callers append ".pid"). In
+// app-bind mode the socket lives in an app-owned per-uid subdirectory, so we
+// keep the pid file one level up in the server-owned parent directory, where the
+// app uid cannot unlink or forge it. The socket basename (<vhost>_<app>.sock) is
+// globally unique, so it stays unique in the parent. Returns buf (the rewritten
+// path) or, for the normal case / on any unexpected shape, the socket path.
+const char *LocalWorker::getPidFileBase(char *buf, int len)
+{
+    const char *sock = getConfig().getServerAddr().getUnix();
+    if (!getConfig().getAppBindSocket() || !sock || !*sock)
+        return sock;
+    const char *name = strrchr(sock, '/');          // "/<vhost>_<app>.sock"
+    if (!name || name == sock)
+        return sock;
+    int dirLen = (int)(name - sock);                // ".../<uid>"
+    char dir[4096];
+    if (dirLen <= 0 || dirLen >= (int)sizeof(dir))
+        return sock;
+    memcpy(dir, sock, dirLen);
+    dir[dirLen] = '\0';
+    char *parent = strrchr(dir, '/');               // "/<uid>"
+    if (!parent || parent == dir)
+        return sock;
+    *parent = '\0';                                 // dir = parent directory
+    snprintf(buf, len, "%s%s", dir, name);          // parent + "/<name>.sock"
+    return buf;
+}
+
+
 int LocalWorker::openLockPidFile(const char *pSocketPath)
 {
     char bufPidFile[4096];
     snprintf(bufPidFile, sizeof(bufPidFile), "%s.pid",
              pSocketPath);
-    int fd = nio_open(bufPidFile, O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC, 0644);
+    // No O_TRUNC: the file is opened before the lock is tried, truncating it
+    // would wipe the record of a process that holds the lock.  The record is
+    // rewritten in place at offset 0.  Read access lets the lock holder
+    // re-check the record through this descriptor.
+    int fd = nio_open(bufPidFile, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
     if (fd == -1)
     {
         int err = errno;
@@ -825,8 +1073,14 @@ int LocalWorker::openLockPidFile(const char *pSocketPath)
     if ((ret = lockFile(fd, F_WRLCK)) != 0)
     {
         int err = errno;
-        LS_NOTICE("[%s]: Failed to lock pid file [%s]: %s, locked by PID: %d",
-                  getName(), bufPidFile, strerror(errno), ret);
+        // Busy while another server process starts the application, which
+        // every connection attempt meanwhile runs into.
+        if (err == EAGAIN || err == EACCES)
+            LS_DBG_L("[%s]: pid file [%s] is locked by PID: %d",
+                     getName(), bufPidFile, ret);
+        else
+            LS_NOTICE("[%s]: Failed to lock pid file [%s]: %s, locked by PID: %d",
+                      getName(), bufPidFile, strerror(errno), ret);
         close(fd);
         errno = err;
         return -1;
@@ -862,8 +1116,19 @@ int LocalWorker::processPid(int pid, const char * path)
         if (getConfig().isDetached())
         {
             m_pDetached->pid_info.pid = pid;
-            saveDetachedPid(m_pDetached->fd_pid_file,
-                           &m_pDetached->pid_info, path);
+            if (getConfig().getAppBindSocket())
+            {
+                struct stat st;
+                if (appBindSocketReady(path, &st))
+                    saveDetachedPid(m_pDetached->fd_pid_file,
+                                    &m_pDetached->pid_info, path, &st);
+                else
+                    saveDetachedPid(m_pDetached->fd_pid_file,
+                                    &m_pDetached->pid_info, NULL);
+            }
+            else
+                saveDetachedPid(m_pDetached->fd_pid_file,
+                                &m_pDetached->pid_info, path);
         }
 
     }
@@ -881,9 +1146,8 @@ int LocalWorker::processPid(int pid, const char * path)
         if (getConfig().isDetached())
             setState(ST_NOTSTARTED);
     }
-    if (getConfig().isDetached())
+    if (getConfig().isDetached() && (pid < 0 || m_pDetached->pid_info.inode != 0))
     {
-
         if (m_pDetached->fd_pid_file != -1)
         {
             unlockClosePidFile(m_pDetached->fd_pid_file);
@@ -906,20 +1170,20 @@ bool LocalWorker::loadDetachedPid(int fd, DetachedPidInfo_t *detached_pid)
 
 
 void LocalWorker::saveDetachedPid(int fd, DetachedPidInfo_t *detached_pid,
-                                 const char *path)
+                                  const char *path, const struct stat *pStat)
 {
     struct stat st;
-    if (stat(path, &st) == 0)
+    if (!pStat && path && stat(path, &st) == 0)
+        pStat = &st;
+    if (pStat)
     {
-        m_pDetached->pid_info.inode = st.st_ino;
-        m_pDetached->pid_info.last_modify = st.st_mtime;
-
-        const char *bin_path = ((LocalWorkerConfig *)getConfigPointer())->getCommand();
-        if (bin_path && nio_stat(bin_path, &st) == 0)
-        {
-            m_pDetached->pid_info.bin_last_mod = st.st_mtime;
-        }
+        detached_pid->inode = pStat->st_ino;
+        detached_pid->last_modify = pStat->st_mtime;
     }
+
+    const char *bin_path = ((LocalWorkerConfig *)getConfigPointer())->getCommand();
+    if (bin_path && nio_stat(bin_path, &st) == 0)
+        detached_pid->bin_last_mod = st.st_mtime;
     pwrite(fd, detached_pid, sizeof(DetachedPidInfo_t), 0);
 }
 
@@ -938,6 +1202,12 @@ bool LocalWorker::detectBinaryChange()
 
 void LocalWorker::removeOldDetachedSocket()
 {
+    if (getConfig().getAppBindSocket())
+    {
+        LS_DBG_L("[%s] leave app-managed unix socket in place: %s",
+                 getName(), getConfig().getServerAddr().getUnix());
+        return;
+    }
     LS_INFO("[%s] remove unix socket for detached process: %s",
             getName(), getConfig().getServerAddr().getUnix());
     unlink( getConfig().getServerAddr().getUnix() );
@@ -948,6 +1218,9 @@ void LocalWorker::killOldDetachedInstance(DetachedPidInfo_t *detached_pid)
 {
     LS_INFO("[%s] kill current detached process: %d",
             getName(), m_pDetached->pid_info.pid);
+    // Drop the same-second "running" answer, a restart right after this must
+    // start a new instance; the pid stays for the cleanup below.
+    m_pDetached->last_check_time = 0;
     removeOldDetachedSocket();
     int pid = detached_pid->pid;
     if (pid <= 1)
@@ -962,13 +1235,123 @@ void LocalWorker::killOldDetachedInstance(DetachedPidInfo_t *detached_pid)
 
 
 
-int LocalWorker::isDetachedAlreadyRunning()
+// App-bind mode: count a start that ended before the application bound its
+// socket.  The count is kept in the pid file (DetachedPidInfo::reserved), so
+// every server process backs off the same start loop; a start that binds
+// resets it.  Called with the pid file locked by this process.
+void LocalWorker::recordAppBindEarlyExit()
+{
+    DetachedPidInfo_t &info = m_pDetached->pid_info;
+    if (info.reserved < 0xffff)
+        ++info.reserved;
+    info.pid = -1;
+    info.inode = 0;
+    pwrite(m_pDetached->fd_pid_file, &info, sizeof(info), 0);
+    if (info.reserved >= APP_BIND_EARLY_EXIT_MAX)
+        LS_NOTICE("[%s]: application did not bind its socket in %u starts in "
+                  "a row, hold back restarting it for %d seconds.", getName(),
+                  info.reserved, appBindBackoffSecs(info.reserved));
+}
+
+
+// App-bind mode, with the pid file locked: the seconds left before starting
+// the application again, after too many starts in a row ended before it bound
+// its socket.  The pid file was last written when the last one ended.  A
+// restart requested after that (restart marker) does not wait.
+int LocalWorker::appBindStartBackoff(int fdLocked, uint32_t *earlyExits)
+{
+    DetachedPidInfo_t info;
+    struct stat st;
+    *earlyExits = 0;
+    if (!loadDetachedPid(fdLocked, &info) || info.inode != 0)
+        return 0;
+    *earlyExits = info.reserved;
+    if (info.reserved < APP_BIND_EARLY_EXIT_MAX || fstat(fdLocked, &st) == -1)
+        return 0;
+    if (m_pRestartMarker && m_pRestartMarker->getLastReset() >= st.st_mtime)
+        return 0;
+    long wait = (long)st.st_mtime + appBindBackoffSecs(info.reserved)
+                - (long)DateTime::s_curTime;
+    return (wait > 0) ? (int)wait : 0;
+}
+
+
+int LocalWorker::isDetachedAlreadyRunning(int fdLocked)
 {
     char bufPidFile[4096];
     int ret;
     if (m_pDetached)
     {
-        if (m_pDetached->last_check_time == DateTime::s_curTime
+        // App-bind mode: the socket is bound by the application after it is
+        // spawned, so at spawn time the pid file was left open/locked with the
+        // socket inode not yet recorded (inode == 0). Poll here (driven from the
+        // per-second connection-retry path via readyToConnect(), and from
+        // onTimer) to either:
+        //   - finalize once the socket appears: record its inode/mtime and
+        //     release the pid file, so the normal "already running" check below
+        //     applies from then on; or
+        //   - fail fast if the application exited before binding its socket:
+        //     release the pid file and report not-running so it can be restarted
+        //     immediately instead of waiting out the startup grace window.
+        if (m_pDetached->fd_pid_file != -1
+            && getConfig().getAppBindSocket()
+            && m_pDetached->pid_info.inode == 0)
+        {
+            // The stat + kill probe below is relatively costly and this is polled
+            // from the connect path on every request; run it at most once per
+            // second and report the cached "still starting" in between.
+            if (m_pDetached->last_check_time == DateTime::s_curTime)
+                return 2;
+            m_pDetached->last_check_time = DateTime::s_curTime;
+
+            int pid = m_pDetached->pid_info.pid;
+            const char *sockPath = getConfig().getServerAddr().getUnix();
+            struct stat st;
+            if (appBindSocketReady(sockPath, &st))
+            {
+                m_pDetached->pid_info.reserved = 0;
+                saveDetachedPid(m_pDetached->fd_pid_file,
+                                &m_pDetached->pid_info, sockPath, &st);
+                unlockClosePidFile(m_pDetached->fd_pid_file);
+                m_pDetached->fd_pid_file = -1;
+                LS_INFO("[%s]: detached application socket [%s] is ready, "
+                        "pid: %d.", getName(), sockPath, pid);
+                return 1;
+            }
+            if (pid > 0 && kill(pid, 0) == -1 && errno == ESRCH)
+            {
+                LS_NOTICE("[%s]: detached application (pid: %d) exited before "
+                          "binding its socket, allow restart.", getName(), pid);
+                recordAppBindEarlyExit();
+                unlockClosePidFile(m_pDetached->fd_pid_file);
+                m_pDetached->fd_pid_file = -1;
+                m_pDetached->pid_info.pid = -1;
+                return 0;
+            }
+            // Still running but never bound: nothing would ever connect to
+            // it, and this process would hold the start lock until it exits.
+            if (DateTime::s_curTime - m_tmAppBindStart
+                >= APP_BIND_SOCKET_START_GRACE)
+            {
+                LS_NOTICE("[%s]: detached application (pid: %d) did not bind "
+                          "its socket [%s] in %d seconds, stop it.", getName(),
+                          pid, sockPath, APP_BIND_SOCKET_START_GRACE);
+                if (pid > 1)
+                    killOldDetachedInstance(&m_pDetached->pid_info);
+                recordAppBindEarlyExit();
+                unlockClosePidFile(m_pDetached->fd_pid_file);
+                m_pDetached->fd_pid_file = -1;
+                m_pDetached->pid_info.pid = -1;
+                return 0;
+            }
+            LS_DBG_L("[%s] app-bind socket not ready yet, still starting.",
+                     getName());
+            return 2;
+        }
+        // The cached answer is only for unlocked callers; one holding the
+        // lock must see what another process may have just published.
+        if (fdLocked == -1
+            && m_pDetached->last_check_time == DateTime::s_curTime
             && m_pDetached->pid_info.pid > 0)
         {
             LS_DBG_L("[%s] is running as pid: %d.",
@@ -990,16 +1373,24 @@ int LocalWorker::isDetachedAlreadyRunning()
     if (nio_stat(service_addr.getUnix(), &st) == -1)
         return -1;
 
-    snprintf(bufPidFile, sizeof(bufPidFile), "%s.pid",
-             service_addr.getUnix());
-    int fd = open(bufPidFile, O_RDONLY );
+    // Closing any descriptor of the pid file drops this process's fcntl()
+    // lock on it, so a caller holding the lock passes its descriptor.
+    int fd = fdLocked;
     if (fd == -1)
-        return -1;
+    {
+        char pidBuf[4096];
+        snprintf(bufPidFile, sizeof(bufPidFile), "%s.pid",
+                 getPidFileBase(pidBuf, sizeof(pidBuf)));
+        fd = open(bufPidFile, O_RDONLY | O_NONBLOCK);
+        if (fd == -1)
+            return -1;
+    }
 
     if (!m_pDetached)
         m_pDetached = new DetachedProcess_t();
     ret = loadDetachedPid(fd, &m_pDetached->pid_info);
-    close(fd);
+    if (fd != fdLocked)
+        close(fd);
     if (ret != 1)
     {
         m_pDetached->pid_info.pid = -1;
@@ -1028,11 +1419,10 @@ int LocalWorker::startDetachedWorker(int force)
     int pid;
     int fd;
     int ret;
-    int tries = 0;
+    int stopPid = -1;
     if (m_tmResourceLimited == DateTime::s_curTime)
         return -SC_508;
 
-TRY_AGAIN:
     ret = isDetachedAlreadyRunning();
     if (ret == 1)
     {
@@ -1042,10 +1432,9 @@ TRY_AGAIN:
                 > m_pDetached->pid_info.last_modify)
                 force = 1;
         }
+        // Stopped below, once the lock shows no other process replaced it.
         if (force || serverLevelRestartPhp())
-        {
-            killOldDetachedInstance(&m_pDetached->pid_info);
-        }
+            stopPid = m_pDetached->pid_info.pid;
         else
             return 1;
     }
@@ -1054,61 +1443,116 @@ TRY_AGAIN:
 
     LocalWorkerConfig &config = getConfig();
     const GSockAddr &service_addr = config.getServerAddr();
-    int fd_pid_file = openLockPidFile(service_addr.getUnix());
+    // For app-bind mode the socket lives in an app-owned per-uid subdirectory;
+    // ensure that directory exists for the socket (lscgid enforces its final
+    // ownership/mode at spawn). The pid lock file itself stays in the
+    // server-owned parent directory (getPidFileBase) so the app cannot tamper
+    // with it.
+    if (config.getAppBindSocket())
+        prepareAppBindSocket(config);
+    char pidBuf[4096];
+    const char *pidBase = getPidFileBase(pidBuf, sizeof(pidBuf));
+    int fd_pid_file = openLockPidFile(pidBase);
     if (fd_pid_file == -1)
     {
-        if (errno == EAGAIN)
+        // The kernel drops an fcntl() lock when its holder closes the file or
+        // exits, so a busy lock means another server process is starting the
+        // application right now.  Never break it: that process has already
+        // bound the socket path and is waiting for lscgid, a second start
+        // would replace its socket and leave its instance unreachable.
+        if (errno == EAGAIN || errno == EACCES)
         {
-            if (++tries < 5)
+            LS_DBG_L("[%s] is starting up by another process.", getName());
+            // App-bind mode: that process holds the lock until the app binds
+            // its socket, connects meanwhile fail with ENOENT/ECONNREFUSED.
+            // Let stillStartingApp() queue them here too, not restart and 503.
+            if (config.getAppBindSocket())
             {
-                if (tries < 4)
-                {
-                    LS_NOTICE("[%s]: Could be detached process being started, wait and retry: %d",
-                        getName(), tries);
-                    usleep(10000);
-                }
-                else
-                {
-                    char bufPidFile[4096];
-                    snprintf(bufPidFile, sizeof(bufPidFile), "%s.pid",
-                             service_addr.getUnix());
-
-                    LS_NOTICE("[%s]: Could be dead lock, remove pid file [%s] and retry",
-                              getName(), bufPidFile);
-                    unlink(bufPidFile);
-                }
-                goto TRY_AGAIN;
+                if (!m_pDetached)
+                    m_pDetached = new DetachedProcess();
+                m_pDetached->pid_info.pid = 0;
+                markAppBindStart();
             }
+            return 0;
         }
         LS_ERROR("[%s]: Failed to lock pid file for [%s]: %s",
                  getName(), service_addr.getUnix(), strerror(errno));
         return -1;
     }
 
+    // Another server process may have finished a start between the check
+    // above and taking the lock; one that is not the instance to stop is the
+    // one to use.
+    if (isDetachedAlreadyRunning(fd_pid_file) == 1)
+    {
+        if (m_pDetached->pid_info.pid != stopPid)
+        {
+            unlockClosePidFile(fd_pid_file);
+            LS_DBG_L("[%s] started by another process as pid: %d.",
+                     getName(), m_pDetached->pid_info.pid);
+            return 1;
+        }
+        killOldDetachedInstance(&m_pDetached->pid_info);
+    }
+
+    uint32_t earlyExits = 0;
+    if (config.getAppBindSocket())
+    {
+        int wait = appBindStartBackoff(fd_pid_file, &earlyExits);
+        if (wait > 0)
+        {
+            unlockClosePidFile(fd_pid_file);
+            // Nothing is starting: drop the "being started" mark (pid 0) a
+            // busy lock left, or stillStartingApp() keeps the requests of
+            // this process queued through the whole backoff.
+            if (m_pDetached)
+                m_pDetached->pid_info.pid = -1;
+            LS_DBG_L("[%s] application keeps ending before binding its socket, "
+                     "start it again in %d seconds.", getName(), wait);
+            return -SC_503;
+        }
+    }
+
     removeOldDetachedSocket();
 
-    ret = CoreSocket::listen(service_addr, config.getBackLog(), &fd,
-                             LS_SOCK_NODELAY, -1, -1);
-    if (fd == -1)
+    if (config.getAppBindSocket())
     {
-        LS_ERROR("[%s]: Failed to listen socket [%s]: %s",
-                 getName(), service_addr.getUnix(), strerror(errno));
-        unlockClosePidFile(fd_pid_file);
-        return -1;
+        // The app bind()s its own listening socket; LiteSpeed connects to it by
+        // path. Do not pre-bind (the per-uid dir was already prepared above),
+        // and hand the child /dev/null on fd 0 instead of a listening socket.
+        markAppBindStart();
+        fd = open("/dev/null", O_RDWR);
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    else
+    {
+        ret = CoreSocket::listen(service_addr, config.getBackLog(), &fd,
+                                 LS_SOCK_NODELAY, -1, -1);
+        if (fd == -1)
+        {
+            LS_ERROR("[%s]: Failed to listen socket [%s]: %s",
+                     getName(), service_addr.getUnix(), strerror(errno));
+            unlockClosePidFile(fd_pid_file);
+            return -1;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
 
     if (!m_pDetached)
         m_pDetached = new DetachedProcess();
     m_pDetached->fd_pid_file = fd_pid_file;
     m_pDetached->last_check_time = DateTime::s_curTime;
-    m_pDetached->pid_info.pid = -1;
-    saveDetachedPid(fd_pid_file, &m_pDetached->pid_info,
-                   service_addr.getUnix());
+    m_pDetached->pid_info = DetachedPidInfo_t();
+    m_pDetached->pid_info.reserved = earlyExits;
+    if (config.getAppBindSocket())
+        saveDetachedPid(fd_pid_file, &m_pDetached->pid_info, NULL);
+    else
+        saveDetachedPid(fd_pid_file, &m_pDetached->pid_info,
+                        service_addr.getUnix());
 
 
     pid = workerExec(config, fd);
-    // SCM_RIGHTS gives lscgid its own descriptor; do not retain the listener.
+    // SCM_RIGHTS gives lscgid its own descriptor; do not retain the listener
+    // (or, in app-bind mode, /dev/null).
     close(fd);
     if (pid != 0)
     {
