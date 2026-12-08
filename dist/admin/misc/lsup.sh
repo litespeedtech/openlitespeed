@@ -1,6 +1,6 @@
 #! /bin/sh
 
-LSUPVERSION=v2.85-09/26/2026
+LSUPVERSION=v2.86-12/01/2026
 
 PIDFILE=/tmp/lshttpd/lshttpd.pid
 
@@ -292,7 +292,7 @@ clean()
     else 
         rm -rf /tmp/shm/ols/*
     fi
-    rm -rf ${LSWSHOME}/cgid/cgid.sock*
+    rm -rf ${LSWSHOME}/admin/cgid/cgid.sock*
     rm -rf ${LSWSHOME}/autoupdate/*
     
     startService
@@ -616,8 +616,11 @@ if [ -f ${LSWSHOME}/bin/openlitespeed ] ; then
     echo "###" >> ols.conf
 fi
 
+INSTALL_FAILED=no
 if [ "$ONLYBIN" = "no" ] ; then 
-    ./install.sh
+    if ! ./install.sh ; then
+        INSTALL_FAILED=yes
+    fi
 else
     stopService
     mv -f ${LSWSHOME}/bin/openlitespeed ${LSWSHOME}/bin/openlitespeed.old
@@ -652,6 +655,10 @@ if [ "$ONLYBIN" = "no" ] ; then
     PACKNAME="files"
 else
     PACKNAME="binaries"
+fi
+if [ "$INSTALL_FAILED" = "yes" ] ; then
+    echoR "Installation failed, see the messages above; service is ${RUNSTATE}."
+    exit 1
 fi
 echoG "All ${PACKNAME} are updated and service is ${RUNSTATE}."
 echo 
