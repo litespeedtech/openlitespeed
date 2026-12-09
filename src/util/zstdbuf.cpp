@@ -107,6 +107,7 @@ void ZstdBuf::setEncoderParams()
 
 int ZstdBuf::init(int type, int level)
 {
+    release();
     if (type == COMPRESSOR_DECOMPRESS)
         m_iType = COMPRESSOR_DECOMPRESS;
     else
@@ -251,14 +252,15 @@ int ZstdBuf::isStreamFinished()
 
 int ZstdBuf::endStream()
 {
+    int ret = 0;
     if (m_iType == COMPRESSOR_COMPRESS)
     {
         m_pNextIn = NULL;
         m_iAvailIn = 0;
-        process(ZSTD_e_end);
+        ret = process(ZSTD_e_end);
     }
     m_iStreamStarted = 0;
-    if (isStreamFinished() != LS_OK)
+    if (ret != 0 || isStreamFinished() != LS_OK)
         return LS_FAIL;
     return 0;
 }

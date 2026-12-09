@@ -31,10 +31,12 @@
 #include <util/stringtool.h>
 #include <http/httpserverconfig.h>
 #include <http/serverprocessconfig.h>
+#include <main/mainserverconfig.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +55,7 @@
 #include "cgroupconn.h"
 #include "cgroupuse.h"
 #include "ns.h"
+#include "nsnosandbox.h"
 #include "nsopts.h" // For DEBUG_MESSAGE
 #include "use_bwrap.h"
 #include <sys/prctl.h>
@@ -697,14 +700,11 @@ static int execute_cgi(lscgid_t *pCGI)
     char ch;
     uint32_t pid = (uint32_t)getpid();
 
-    /* Detached command mode executes request-supplied shell text rather than
-     * the executable path carried by the request.  There is therefore no
-     * filesystem object whose ownership can authorize running it as root. */
-    if (geteuid() == 0 && pCGI->m_data.m_uid == 0 &&
-        **pCGI->m_argv == '&')
+    if (!s_uid &&
+        ServerProcessConfig::getInstance().isDedicatedWorkerUid(pCGI->m_data.m_uid))
     {
         static char reason[] =
-            "lscgid: detached command execution is forbidden as root";
+            "lscgid: applications cannot run as the dedicated worker UID";
         errno = EACCES;
         set_cgi_error(reason, NULL);
         return 403;
@@ -820,21 +820,9 @@ static int execute_cgi(lscgid_t *pCGI)
         }
     }
     *(pCGI->m_argv[0]) = ch;
-    if (ch == '&')
-    {
-        static char shell_path[] = "/bin/sh";
-        static const char sHeader[] = "Status: 200\r\n\r\n";
-        writeall(STDOUT_FILENO, sHeader, sizeof(sHeader) - 1);
-        pCGI->m_pCGIDir = shell_path;
-        pCGI->m_argv[0] = shell_path;
-    }
-    else
-    {
-        //pCGI->m_argv[0] = strdup( pCGI->m_pCGIDir );
-        pCGI->m_argv[0] = pCGI->m_pCGIDir;
-    }
+    pCGI->m_argv[0] = pCGI->m_pCGIDir;
 
-    int path_rc = check_root_exec_path(pCGI);
+    int path_rc = check_root_exec_path(pCGI, 1);
     if (path_rc)
         return path_rc;
 
@@ -1619,6 +1607,19 @@ sighandler_t my_signal(int sig, sighandler_t f)
 }
 
 
+static void load_root_exec_list(void)
+{
+    char path[PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s%s",
+             MainServerConfig::getInstance().getServerRoot(),
+             ROOTCHECK_ROOT_EXEC_CONF);
+    if (rootcheck_load_root_exec_list(path))
+        ls_stderr("lscgid: %s is not used, only built-in executables may "
+                  "run as root\n", path);
+}
+
+
 int lscgid_main(int fd, char *argv0, const char *secret, char *pSock,
                 const char *stderrLogPath, int stderrLogFd)
 {
@@ -1633,6 +1634,15 @@ int lscgid_main(int fd, char *argv0, const char *secret, char *pSock,
     my_signal(SIGUSR1, sigusr1);
     signal(SIGPIPE, SIG_IGN);
     s_uid = geteuid();
+    if (s_uid == 0)
+    {
+        load_root_exec_list();
+#if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
+        ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
+        if (procConf.isDedicatedWorkerUid(procConf.getWrkUid()))
+            nsnosandbox_refuse_uid(procConf.getWrkUid());
+#endif
+    }
     rootcheck_set_error_callback(set_cgi_error);
 
     memcpy(s_pSecret, secret, sizeof(s_pSecret));

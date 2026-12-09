@@ -82,6 +82,7 @@ echo ""
 if [ "x$TMP_YN" != "xy" ] && [ "x$TMP_YN" != "xY" ]; then
     rm -rf "$BASE_DIR"/conf
     rm -rf "$BASE_DIR"/admin/conf
+    rm -rf "$BASE_DIR"/admin/cgid
     rm -rf "$BASE_DIR"/backup
 else
     DELETE_ALL=0
@@ -101,7 +102,10 @@ rm -rf "$BASE_DIR"/docs
 rm -rf "$BASE_DIR"/DEFAULT
 rm -rf "${BASE_DIR:?}"/bin
 rm -rf "$BASE_DIR"/fcgi-bin
-rm -rf "$BASE_DIR"/admin/cgid
+if [ -d "$BASE_DIR"/admin/cgid ]; then
+    find "$BASE_DIR"/admin/cgid -mindepth 1 -maxdepth 1 ! -name conf \
+        -exec rm -rf {} +
+fi
 rm -rf "$BASE_DIR"/admin/fcgi-bin
 rm -rf "$BASE_DIR"/admin/html.open
 rm -rf "$BASE_DIR"/admin/html.disabled

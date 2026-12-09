@@ -63,12 +63,14 @@ int BrotliBuf::release()
         BrotliDecoderDestroyInstance(m_pDecoder);
     else
         BrotliEncoderDestroyInstance(m_pEncoder);
+    m_pEncoder = NULL;
     return 0;
 }
 
 
 int BrotliBuf::init(int type, int level)
 {
+    release();
     if (type == COMPRESSOR_DECOMPRESS)
         m_iType = COMPRESSOR_DECOMPRESS;
     else
@@ -139,8 +141,9 @@ int BrotliBuf::process(BrotliEncoderOperation op)
         if (!m_iAvailOut)
         {
             m_pNextOut = (unsigned char *)m_pCompressCache->getWriteBuffer(size);
+            if (!m_pNextOut)
+                return LS_FAIL;
             m_iAvailOut = size;
-            assert(m_iAvailOut);
         }
         if (m_iType == COMPRESSOR_COMPRESS)
             ret = BrotliEncoderCompressStream(m_pEncoder, op, &m_iAvailIn,

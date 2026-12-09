@@ -19,6 +19,7 @@
 
 #include <log4cxx/logger.h>
 #include <lsr/ls_memcheck.h>
+#include <lsr/ls_odc.h>
 #include <shm/lsshmpool.h>
 #include <shm/lsshmhash.h>
 #include <util/gpath.h>
@@ -178,6 +179,9 @@ LsShm::LsShm(const char *pMapName)
     , m_status(LSSHM_NOTREADY)
     , m_pFileName(NULL)
     , m_iFd(-1)
+    , m_iDirFd(-1)
+    , m_ownerUid(0)
+    , m_pRegKey(NULL)
     , m_pShmLock(NULL)
     , x_pShmMap(NULL)
     , m_iMaxSizeO(0)
@@ -197,7 +201,7 @@ LsShm::~LsShm()
 #ifdef DEBUG_RUN
         SHM_NOTICE("LsShm::~LsShm remove %s <%p>", m_pFileName, s_pBase);
 #endif
-        getBase()->remove(m_pFileName);
+        getBase()->remove(m_pRegKey ? m_pRegKey : m_pFileName);
     }
     cleanup();
     if (m_pGPool)
@@ -322,6 +326,36 @@ LsShm *LsShm::open(const char *mapName, LsShmXSize_t initsize,
                    const char *pBaseDir, int mode,
                    LsShmXSize_t addrMapSize)
 {
+    return openImpl(mapName, initsize, pBaseDir, mode, addrMapSize, -1, 0);
+}
+
+
+LsShm *LsShm::openAt(int dirfd, const char *pDirPath, const char *mapName,
+                     LsShmXSize_t initsize, uid_t owner, int mode,
+                     LsShmXSize_t addrMapSize)
+{
+    if (dirfd < 0 || pDirPath == NULL || *pDirPath == 0)
+    {
+        setErrMsg(LSSHM_BADPARAM, "Invalid SHM directory.");
+        return NULL;
+    }
+    size_t len = mapName ? strlen(mapName) : 0;
+    if (len == 0 || strchr(mapName, '/') || !strcmp(mapName, ".")
+        || !strcmp(mapName, "..")
+        || len + sizeof("." LSSHM_SYSLOCK_FILE_EXT ".bad") > NAME_MAX + 1)
+    {
+        setErrMsg(LSSHM_BADPARAM, "Invalid SHM map name.");
+        return NULL;
+    }
+    return openImpl(mapName, initsize, pDirPath, mode, addrMapSize, dirfd,
+                    owner);
+}
+
+
+LsShm *LsShm::openImpl(const char *mapName, LsShmXSize_t initsize,
+                       const char *pBaseDir, int mode,
+                       LsShmXSize_t addrMapSize, int dirfd, uid_t owner)
+{
     int i;
     LsShm *pObj;
     char buf[0x1000] = "";
@@ -329,13 +363,41 @@ LsShm *LsShm::open(const char *mapName, LsShmXSize_t initsize,
     if (mapName == NULL)
         return NULL;
 
-    if (pBaseDir != NULL)
+    char regKey[NAME_MAX + 64] = "";
+    if (dirfd >= 0)
+    {
+        struct stat st;
+        if (fstat(dirfd, &st) != 0)
+        {
+            setErrMsg(LSSHM_SYSERROR, "Unable to stat SHM directory [%s], %s.",
+                      pBaseDir, strerror(errno));
+            return NULL;
+        }
+        snprintf(regKey, sizeof(regKey), "@%llx:%llx/%s.%s",
+                 (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                 mapName, LSSHM_SYSSHM_FILE_EXT);
+        if ((pObj = getExisting(regKey)) != NULL)
+        {
+            if (ownerOk(pObj->m_iFd, owner)
+                && ownerOk(pObj->m_locks.getfd(), owner))
+                return pObj;
+            pObj->close();
+            setErrMsg(LSSHM_BADMAPFILE, "SHM map [%s/%s] has another owner.",
+                      pBaseDir, mapName);
+            return NULL;
+        }
+    }
+    else if (pBaseDir != NULL)
     {
         int len = strlen(pBaseDir);
         if (pBaseDir[len - 1] == '/')
             --len;
-        snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, pBaseDir, mapName,
-                 LSSHM_SYSSHM_FILE_EXT);
+        if (snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, pBaseDir, mapName,
+                     LSSHM_SYSSHM_FILE_EXT) >= (int)sizeof(buf))
+        {
+            setErrMsg(LSSHM_BADPARAM, "SHM path too long [%s].", pBaseDir);
+            return NULL;
+        }
         if ((pObj = getExisting(buf)) != NULL)
             return pObj;
     }
@@ -350,10 +412,30 @@ LsShm *LsShm::open(const char *mapName, LsShmXSize_t initsize,
         }
     }
 
-    LsShmStatus_t stat;
-    pObj = new LsShm(mapName);
-    if (pObj != NULL)
+    LsShmStatus_t stat = LSSHM_SYSERROR;
+    // A map whose lock file was missing or not usable is removed and created
+    // again once.
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
+        pObj = new LsShm(mapName);
+        if (pObj == NULL)
+        {
+            stat = LSSHM_SYSERROR;
+            break;
+        }
+        if (dirfd >= 0)
+        {
+            pObj->m_ownerUid = owner;
+            pObj->m_pRegKey = strdup(regKey);
+            pObj->m_iDirFd = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+            if (pObj->m_iDirFd < 0 || pObj->m_pRegKey == NULL)
+            {
+                setErrMsg(LSSHM_SYSERROR, "Unable to use SHM directory [%s], %s.",
+                          pBaseDir, strerror(errno));
+                delete pObj;
+                return NULL;
+            }
+        }
         if (addrMapSize > 0)
             pObj->reserveAddrSpace(addrMapSize);
         stat = pObj->initShm(mapName, initsize, pBaseDir, mode);
@@ -365,9 +447,10 @@ LsShm *LsShm::open(const char *mapName, LsShmXSize_t initsize,
         if (stat == LSSHM_BADVERSION)
             pObj->deleteFile();
         delete pObj;
+        if (stat != LSSHM_BADVERSION)
+            break;
+        clrErrMsg();
     }
-    else
-        stat = LSSHM_SYSERROR;
     if (*getErrMsg() == '\0')       // if no error message, set generic one
         setErrMsg(stat, "Unable to setup SHM MapFile [%s].", buf);
 
@@ -386,7 +469,7 @@ LsShmStatus_t LsShm::checkMagic(LsShmMap *mp, const char *mName) const
 void LsShm::deleteFile()
 {
     if (m_pFileName != NULL)
-        unlink(m_pFileName);
+        unlinkFile(m_pFileName, LSSHM_SYSSHM_FILE_EXT);
 }
 
 
@@ -394,15 +477,10 @@ void LsShm::backupBrokenFile()
 {
     if (m_pFileName == NULL)
         return;
-    char target[4096];
-    int len = snprintf(target, 4096, "%s.bad", m_pFileName);
-    rename(m_pFileName, target);
-
-    char lock_target[5000];
-    len -= 7;
-    strcpy(&target[len], "lock");
-    snprintf(lock_target, sizeof(lock_target), "%s.bad", target);
-    rename(target, lock_target);
+    renameToBad(m_pFileName, LSSHM_SYSSHM_FILE_EXT);
+    char lock[0x1000];
+    if (lockPath(lock, sizeof(lock)) == 0)
+        renameToBad(lock, LSSHM_SYSLOCK_FILE_EXT);
     if (s_fatalErrorCb)
         (*s_fatalErrorCb)();    
 }
@@ -474,10 +552,20 @@ void LsShm::cleanup()
         ::close(m_iFd);
         m_iFd = -1;
     }
+    if (m_iDirFd != -1)
+    {
+        ::close(m_iDirFd);
+        m_iDirFd = -1;
+    }
     if (m_pFileName != NULL)
     {
         free(m_pFileName);
         m_pFileName = NULL;
+    }
+    if (m_pRegKey != NULL)
+    {
+        free(m_pRegKey);
+        m_pRegKey = NULL;
     }
     if (obj.m_pName != NULL)
     {
@@ -513,16 +601,157 @@ LsShmStatus_t LsShm::expandFile(LsShmOffset_t from, LsShmXSize_t incrSize)
 }
 
 
+// True if the entry at pName in dirFd cannot be a map or lock file: a link,
+// a non-regular file, a file with other links, or, when checkOwner is set,
+// a file owned by neither owner nor root.
+static bool isBadEntry(int dirFd, const char *pName, int checkOwner,
+                       uid_t owner)
+{
+    struct stat st;
+    if (fstatat(dirFd, pName, &st, AT_SYMLINK_NOFOLLOW) == -1)
+        return false;
+    return !S_ISREG(st.st_mode) || st.st_nlink != 1
+           || (checkOwner && st.st_uid != 0 && st.st_uid != owner);
+}
+
+
+// When a create-open fails on a bad entry, removes it so that the next
+// attempt creates the file. Returns 1 if removed; otherwise restores errno.
+static int removeBadEntry(int dirFd, const char *pName, int flags,
+                          int checkOwner, uid_t owner)
+{
+    int err = errno;
+    if ((flags & O_CREAT) && isBadEntry(dirFd, pName, checkOwner, owner)
+        && unlinkat(dirFd, pName, 0) == 0)
+        return 1;
+    errno = err;
+    return 0;
+}
+
+
+static int openMapFile(const char *pName, int flags)
+{
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        int fd = ::open(pName, flags | O_NOFOLLOW | O_CLOEXEC, 0640);
+        struct stat st;
+        if (fd != -1 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+            && st.st_nlink == 1)
+            return fd;
+        if (fd != -1)
+        {
+            ::close(fd);
+            errno = EACCES;
+        }
+        if (attempt > 0 || !removeBadEntry(AT_FDCWD, pName, flags, 0, 0))
+            break;
+    }
+    return -1;
+}
+
+
+int LsShm::fdName(char *pBuf, size_t size, const char *pExt,
+                  const char *pSuffix) const
+{
+    int n = snprintf(pBuf, size, "%s.%s%s", obj.m_pName, pExt, pSuffix);
+    return (n > 0 && (size_t)n < size) ? 0 : -1;
+}
+
+
+int LsShm::lockPath(char *pBuf, size_t size) const
+{
+    size_t len = strlen(m_pFileName);
+    size_t ext = sizeof(LSSHM_SYSSHM_FILE_EXT);
+    if (len <= ext || m_pFileName[len - ext] != '.'
+        || strcmp(m_pFileName + len - ext + 1, LSSHM_SYSSHM_FILE_EXT) != 0)
+        return -1;
+    int n = snprintf(pBuf, size, "%.*s.%s", (int)(len - ext), m_pFileName,
+                     LSSHM_SYSLOCK_FILE_EXT);
+    return (n > 0 && (size_t)n < size) ? 0 : -1;
+}
+
+
+int LsShm::ownerOk(int fd, uid_t owner)
+{
+    struct stat st;
+    return fd != -1 && fstat(fd, &st) == 0
+           && (st.st_uid == 0 || st.st_uid == owner);
+}
+
+
+int LsShm::openFile(const char *pPath, const char *pExt, int flags)
+{
+    if (m_iDirFd == -1)
+        return openMapFile(pPath, flags);
+    char name[NAME_MAX + 1];
+    if (fdName(name, sizeof(name), pExt, "") != 0)
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        int fd = ls_odc_openat(m_iDirFd, name, flags, 0640, 0, NULL);
+        if (fd != -1 && ownerOk(fd, m_ownerUid))
+            return fd;
+        if (fd != -1)
+        {
+            ::close(fd);
+            errno = EACCES;
+        }
+        if (attempt > 0
+            || !removeBadEntry(m_iDirFd, name, flags, 1, m_ownerUid))
+            break;
+    }
+    return -1;
+}
+
+
+int LsShm::unlinkFile(const char *pPath, const char *pExt)
+{
+    if (m_iDirFd == -1)
+        return unlink(pPath);
+    char name[NAME_MAX + 1];
+    if (fdName(name, sizeof(name), pExt, "") != 0)
+        return -1;
+    return unlinkat(m_iDirFd, name, 0);
+}
+
+
+int LsShm::renameToBad(const char *pPath, const char *pExt)
+{
+    if (m_iDirFd == -1)
+    {
+        char to[0x1000 + 8];
+        int n = snprintf(to, sizeof(to), "%s.bad", pPath);
+        if (n < 0 || (size_t)n >= sizeof(to))
+            return -1;
+        return rename(pPath, to);
+    }
+    char from[NAME_MAX + 1], to[NAME_MAX + 1];
+    if (fdName(from, sizeof(from), pExt, "") != 0
+        || fdName(to, sizeof(to), pExt, ".bad") != 0)
+        return -1;
+    return renameat(m_iDirFd, from, m_iDirFd, to);
+}
+
+
 LsShmStatus_t LsShm::openShmFile()
 {
-    m_iFd = ::open(m_pFileName, O_RDWR | O_CREAT | O_EXCL, 0640);
+    m_iFd = openFile(m_pFileName, LSSHM_SYSSHM_FILE_EXT, O_RDWR | O_CREAT | O_EXCL);
     if (m_iFd >= 0)
         return LSSHM_OK;
     if (errno == EEXIST)
     {
-        m_iFd = ::open(m_pFileName, O_RDWR | O_CREAT, 0640);
+        m_iFd = openFile(m_pFileName, LSSHM_SYSSHM_FILE_EXT, O_RDWR | O_CREAT);
         if (m_iFd >= 0)
             return LSSHM_OK;
+    }
+    if (m_iDirFd != -1)
+    {
+        setErrMsg(LSSHM_SYSERROR, "Unable to open/create [%s], %s.",
+                m_pFileName, strerror(errno));
+        return LSSHM_BADMAPFILE;
     }
     if (GPath::createMissingPath(m_pFileName, 0755) < 0)
     {
@@ -530,12 +759,12 @@ LsShmStatus_t LsShm::openShmFile()
                 m_pFileName, strerror(errno));
         return LSSHM_BADMAPFILE;
     }
-    m_iFd = ::open(m_pFileName, O_RDWR | O_CREAT | O_EXCL, 0640);
+    m_iFd = openMapFile(m_pFileName, O_RDWR | O_CREAT | O_EXCL);
     if (m_iFd >= 0)
         return LSSHM_OK;
     if (errno == EEXIST)
     {
-        m_iFd = ::open(m_pFileName, O_RDWR | O_CREAT, 0640);
+        m_iFd = openMapFile(m_pFileName, O_RDWR | O_CREAT);
         if (m_iFd >= 0)
             return LSSHM_OK;
     }
@@ -549,12 +778,19 @@ LsShmStatus_t LsShm::openShmFile()
 LsShmStatus_t LsShm::openLockShmFile(int mode)
 {
     if (mode & LSSHM_OPEN_NEW)
-        unlink(m_pFileName);
+        unlinkFile(m_pFileName, LSSHM_SYSSHM_FILE_EXT);
     LsShmStatus_t ret = openShmFile();
     if (ret != LSSHM_OK)
         return ret;
     ::fcntl(m_iFd, F_SETFD, FD_CLOEXEC);
-    lockFile(m_iFd);
+    if (lockFile(m_iFd) == -1)
+    {
+        setErrMsg(LSSHM_SYSERROR, "Unable to lock [%s], %s.",
+                  m_pFileName, strerror(errno));
+        ::close(m_iFd);
+        m_iFd = -1;
+        return LSSHM_BADMAPFILE;
+    }
     return LSSHM_OK;
 }
 
@@ -601,8 +837,13 @@ LsShmStatus_t LsShm::initShm(const char *mapName, LsShmXSize_t size,
         int len = strlen(pBaseDir);
         if (pBaseDir[len - 1] == '/')
             --len;
-        snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, pBaseDir, mapName,
-                 LSSHM_SYSSHM_FILE_EXT);
+        if (snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, pBaseDir, mapName,
+                     LSSHM_SYSSHM_FILE_EXT) >= (int)sizeof(buf)
+            && m_iDirFd == -1)
+        {
+            setErrMsg(LSSHM_BADPARAM, "SHM path too long [%s].", pBaseDir);
+            return LSSHM_BADPARAM;
+        }
         m_pFileName = buf;
         if (openLockShmFile(mode) != LSSHM_OK)
         {
@@ -617,8 +858,9 @@ LsShmStatus_t LsShm::initShm(const char *mapName, LsShmXSize_t size,
             int len = strlen(s_pDirBase[i]);
             if (s_pDirBase[i][len - 1] == '/')
                 --len;
-            snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, s_pDirBase[i], mapName,
-                     LSSHM_SYSSHM_FILE_EXT);
+            if (snprintf(buf, sizeof(buf), "%.*s/%s.%s", len, s_pDirBase[i],
+                         mapName, LSSHM_SYSSHM_FILE_EXT) >= (int)sizeof(buf))
+                continue;
             m_pFileName = buf;
             if (openLockShmFile(mode) == LSSHM_OK)
                 break;
@@ -645,20 +887,32 @@ LsShmStatus_t LsShm::initShm(const char *mapName, LsShmXSize_t size,
         return LSSHM_BADMAPFILE;
     }
 
-    snprintf(buf, sizeof(buf), "%s/%s.%s",
-             (pBaseDir != NULL) ? pBaseDir : s_pDirBase[i],
-             mapName, LSSHM_SYSLOCK_FILE_EXT);
+    if (snprintf(buf, sizeof(buf), "%s/%s.%s",
+                 (pBaseDir != NULL) ? pBaseDir : s_pDirBase[i],
+                 mapName, LSSHM_SYSLOCK_FILE_EXT) >= (int)sizeof(buf)
+        && m_iDirFd == -1)
+    {
+        setErrMsg(LSSHM_BADPARAM, "SHM lock path too long [%s].", m_pFileName);
+        return LSSHM_BADPARAM;
+    }
 
     if (mystat.st_size == 0)
     {
         gettimeofday(&tv, NULL);
         id = tv.tv_sec * 1000000 + tv.tv_usec;
-        unlink(buf);
+        unlinkFile(buf, LSSHM_SYSLOCK_FILE_EXT);
     }
 
-    int fdLock = ::open(buf, O_RDWR | O_CREAT, 0640);
-    if (fdLock == -1
-        || (m_status = m_locks.init(buf, fdLock, LSSHM_MINLOCK, id)) != LSSHM_OK)
+    int fdLock = openFile(buf, LSSHM_SYSLOCK_FILE_EXT, O_RDWR | O_CREAT);
+    if (fdLock == -1)
+    {
+        //Report the failure: m_status alone may still say OK here.
+        setErrMsg(LSSHM_SYSERROR, "Unable to open SHM LockFile [%s], %s.",
+                  buf, strerror(errno));
+        m_status = LSSHM_BADMAPFILE;
+        return m_status;
+    }
+    if ((m_status = m_locks.init(buf, fdLock, LSSHM_MINLOCK, id)) != LSSHM_OK)
     {
         if (*getErrMsg() == '\0')       // if no error message, set generic one
             setErrMsg(LSSHM_BADMAPFILE, "Unable to set SHM LockFile for [%s].", buf);
@@ -759,7 +1013,7 @@ LsShmStatus_t LsShm::initShm(const char *mapName, LsShmXSize_t size,
         return LSSHM_BADVERSION;
     m_status = LSSHM_READY;
     m_iRef = 1;
-    getBase()->insert(m_pFileName, this);
+    getBase()->insert(m_pRegKey ? m_pRegKey : m_pFileName, this);
 
     return LSSHM_OK;
 }

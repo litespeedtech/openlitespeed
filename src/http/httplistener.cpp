@@ -99,10 +99,6 @@ HttpListener::~HttpListener()
         delete m_pSubIpMap;
     if (m_pAdcPortList)
         delete m_pAdcPortList;
-    if (m_reusePortFds.size() > 0)
-    {
-        releaseReusePortSocket();
-    }
 }
 
 
@@ -439,12 +435,6 @@ int HttpListener::activeReusePort(int seq)
 
 
 
-void HttpListener::releaseReusePortSocket()
-{
-    m_reusePortFds.releaseObjects();
-}
-
-
 bool HttpListener::isSameAddr(const struct sockaddr* addr)
 {
     return (GSockAddr::compare(m_sockAddr.get(), addr) == 0);
@@ -535,13 +525,21 @@ int HttpListener::resume()
 
 int HttpListener::stop()
 {
-    if (getfd() != -1)
+    if (getfd() != -1 || m_reusePortFds.size() > 0)
     {
         LS_NOTICE("Stop listener %s, fd %d.", getAddrStr(), getfd());
         MultiplexerFactory::getMultiplexer()->remove(this);
-        close(getfd());
-        setfd(-1);
-//        releaseReusePortSocket();
+        if (m_reusePortFds.size() > 0)
+        {
+            if (m_reusePortFds[0] == getfd())
+                setfd(-1);
+            m_reusePortFds.close();
+        }
+        if (getfd() != -1)
+        {
+            close(getfd());
+            setfd(-1);
+        }
         return 0;
     }
     return EBADF;

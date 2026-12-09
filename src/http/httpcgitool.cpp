@@ -1188,7 +1188,7 @@ int HttpCgiTool::buildCommonEnv(IEnv *pEnv, HttpSession *pSession)
         pEnv->add("SSL_CIPHER_USEKEYSIZE", 21, pBuf, n);
 
         pBuf = buf;
-        n = pCrypto->getEnv(HioCrypto::CIPHER_USEKEYSIZE, pBuf, 128);
+        n = pCrypto->getEnv(HioCrypto::CIPHER_ALGKEYSIZE, pBuf, 128);
         pEnv->add("SSL_CIPHER_ALGKEYSIZE", 21, pBuf, n);
         count += 3;
 
@@ -1253,6 +1253,8 @@ int HttpCgiTool::buildCommonEnv(IEnv *pEnv, HttpSession *pSession)
             }
             else
                 n = pCrypto->buildVerifyErrorString(achBuf, sizeof(achBuf));
+            if (pClientCert)
+                X509_free(pClientCert);
             pEnv->add("SSL_CLIENT_VERIFY", 17, achBuf, n);
             ++count;
         }

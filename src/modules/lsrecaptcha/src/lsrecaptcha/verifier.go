@@ -46,10 +46,11 @@ func initVerifier() {
 
 func verifyResp(w http.ResponseWriter, r *http.Request) {
 
-	err := r.ParseForm()
-	if err != nil {
+	// ParseForm() fills r.PostForm from the body before it parses the URL
+	// query, so a query it cannot parse (raw ';', stray '%') still leaves
+	// the posted token readable. Only the body matters here.
+	if err := r.ParseForm(); err != nil {
 		log.Printf("Failed to parse form, %+v", err)
-		return
 	}
 
 	reqEnvs := getReqEnv(r)

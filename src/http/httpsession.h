@@ -424,6 +424,7 @@ private:
     int runExtAuthorizer(const HttpHandler *pHandler);
     int assignHandler(const HttpHandler *pHandler);
     int readReqBody();
+    int readReqBodyAndContinue();
     int reqBodyDone();
     int processURI(const char *pURI);
     int readToHeaderBuf();

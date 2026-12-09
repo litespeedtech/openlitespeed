@@ -544,67 +544,6 @@ int LocalWorker::getCurInstances() const
 // }
 
 
-// static int workerSUExec( LocalWorkerConfig& config, int fd )
-// {
-//     const HttpVHost * pVHost = config.getVHost();
-//     if (( !HttpGlobals::s_pSUExec )||( !pVHost ))
-//         return LS_FAIL;
-//     int mode = pVHost->getRootContext().getSetUidMode();
-//     if ( mode != UID_DOCROOT )
-//         return LS_FAIL;
-//     uid_t uid = pVHost->getUid();
-//     gid_t gid = pVHost->getGid();
-//     if (( uid == HttpGlobals::s_uid )&&
-//         ( gid == HttpGlobals::s_gid ))
-//         return LS_FAIL;
-//
-//     if (( uid < HttpGlobals::s_uidMin )||
-//         ( gid < HttpGlobals::s_gidMin ))
-//     {
-//         LS_INFO( "[VHost:%s] Fast CGI [%s]: suExec access denied,"
-//                     " UID or GID of VHost document root is smaller "
-//                     "than minimum UID, GID configured. ", pVHost->getName(),
-//                     config.getName() ));
-//         return LS_FAIL;
-//     }
-//     const char * pChroot = NULL;
-//     int chrootLen = 0;
-// //    if ( HttpGlobals::s_psChroot )
-// //    {
-// //        pChroot = HttpGlobals::s_psChroot->c_str();
-// //        chrootLen = HttpGlobals::s_psChroot->len();
-// //    }
-//     char achBuf[4096];
-//     memccpy( achBuf, config.getCommand(), 0, 4096 );
-//     char * argv[256];
-//     char * pDir ;
-//     SUExec::buildArgv( achBuf, &pDir, argv, 256 );
-//     if ( pDir )
-//         *(argv[0]-1) = '/';
-//     else
-//         pDir = argv[0];
-//     HttpGlobals::s_pSUExec->prepare( uid, gid, config.getPriority(),
-//           pChroot, chrootLen,
-//           pDir, strlen( pDir ), config.getRLimits() );
-//     int rfd = -1;
-//     int pid = HttpGlobals::s_pSUExec->suEXEC( HttpGlobals::s_pServerRoot, &rfd, fd, argv,
-//                 config.getEnv()->get(), NULL );
-// //    if ( pid != -1)
-// //    {
-// //        char achBuf[2048];
-// //        int ret;
-// //        while( ( ret = read( rfd, achBuf, 2048 )) > 0 )
-// //        {
-// //            write( 2, achBuf, ret );
-// //        }
-// //    }
-//     if ( rfd != -1 )
-//         close( rfd );
-//
-//     return pid;
-// }
-
-
 int LocalWorker::workerExec(LocalWorkerConfig &config, int fd)
 {
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
@@ -652,9 +591,12 @@ int LocalWorker::workerExec(LocalWorkerConfig &config, int fd)
                 pVHost->getName(), pVHost->getUid(), pVHost->getGid(),
                 pVHost->getRootContext().getSetUidMode());
     }
-    //if (( uid == HttpGlobals::s_uid )&&
-    //    ( gid == HttpGlobals::s_gid ))
-    //    return LS_FAIL;
+    if (procConfig.isDedicatedWorkerUid(uid))
+    {
+        LS_ERROR("Cannot start external application %s as the dedicated worker UID %u.",
+                 config.getName(), (unsigned)uid);
+        return LS_FAIL;
+    }
     const AutoStr2 *pChroot = NULL;
     const char *pChrootPath = NULL;
     int chrootLen = 0;

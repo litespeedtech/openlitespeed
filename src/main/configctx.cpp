@@ -77,6 +77,7 @@ AutoStr2    ConfigCtx::s_vhAliases("");
 char        ConfigCtx::s_aVhRoot[MAX_PATH_LEN];
 char        ConfigCtx::s_aDocRoot[MAX_PATH_LEN];
 ConfigCtx  *ConfigCtx::s_pCurConfigCtx = NULL;
+int         ConfigCtx::s_iInChroot = 0;
 
 
 long long getLongValue(const char *pValue, int base)
@@ -331,7 +332,7 @@ int ConfigCtx::getAbsolute(char *res, const char *path, int pathOnly)
     if (getRootPath(pRoot, pPath))
         return LS_FAIL;
 
-    if (pChroot)
+    if (pChroot && !s_iInChroot)
     {
         if ((*pRoot) || (strncmp(path, pChroot,
                                  iChrootLen) != 0))
@@ -363,6 +364,19 @@ int ConfigCtx::getAbsolute(char *res, const char *path, int pathOnly)
     }
 
     return ret;
+}
+
+
+const char *ConfigCtx::skipChroot(const char *pPath)
+{
+    const char *pChroot = MainServerConfig::getInstance().getChroot();
+    int len = MainServerConfig::getInstance().getChrootlen();
+    while (len > 1 && pChroot[len - 1] == '/')
+        --len;
+    if (pChroot && len > 1 && strncmp(pPath, pChroot, len) == 0
+        && pPath[len] == '/')
+        return pPath + len;
+    return pPath;
 }
 
 
@@ -779,7 +793,8 @@ void ConfigCtx::configCRL(const XmlNode *pNode, SslContext *pSsl)
 
 
 SslContext *ConfigCtx::justSSLContext(const XmlNode *pNode, const char *pName,
-                                      SslContext *pOldContext, UseAcme *useAcme)
+                                      SslContext *pOldContext, UseAcme *useAcme,
+                                      bool logAcme)
 {
     SslContextConfig config;
     int cv;
@@ -822,6 +837,12 @@ SslContext *ConfigCtx::justSSLContext(const XmlNode *pNode, const char *pName,
     }
     config.m_sCertFile[0] = achCert;
     config.m_sKeyFile[0] = achKey;
+    if (!useAcme)
+    {
+        // The ACME code must not revoke a cert that a setting names.
+        UseAcmeMap::getInstance().addFileCert(achCert);
+        UseAcmeMap::getInstance().addFileCert(achKey);
+    }
     config.m_sName = pName;
 
     const char *pCipher = NULL;
@@ -837,6 +858,7 @@ SslContext *ConfigCtx::justSSLContext(const XmlNode *pNode, const char *pName,
         if ( getValidFile(achCAPath, pTag, "CA Certificate path" ) != 0 )
             return NULL;
         config.m_sCAPath = achCAPath;
+        UseAcmeMap::getInstance().addFileCert(achCAPath);
     }
 
     if (/*(useAcme && (pTag = useAcme->getCertPath()) != NULL) ||*/
@@ -845,6 +867,7 @@ SslContext *ConfigCtx::justSSLContext(const XmlNode *pNode, const char *pName,
         if ( getValidFile(achCAFile, pTag, "CA Certificate file" ) != 0 )
             return NULL;
         config.m_sCAFile = achCAFile;
+        UseAcmeMap::getInstance().addFileCert(achCAFile);
     }
 
 
@@ -922,8 +945,9 @@ SslContext *ConfigCtx::justSSLContext(const XmlNode *pNode, const char *pName,
 
     if (useAcme)
     {
-        LS_NOTICE( "[%s] Using ACME generated SSL certificate configured for [%s]",
-                  getLogId(), pName);
+        if (logAcme)
+            LS_NOTICE( "[%s] Using ACME generated SSL certificate configured for [%s]",
+                      getLogId(), pName);
         useAcme->setSslContext(pSsl);
     }
     return pSsl;
@@ -952,7 +976,14 @@ SslContext *ConfigCtx::newSSLContext(const XmlNode *pNode, const char *pName,
          HttpServerConfig::getInstance().getAcme() == HttpServerConfig::ACME_ON))
         useAcme = UseAcme::acmeFound(pNode, pName);
     if (useAcme)
-        pSslAcme = justSSLContext(pNode, pName, pOldContext, useAcme);
+    {
+        // With certificate files the listener does not serve the ACME cert.
+        pSslAcme = justSSLContext(pNode, pName, pOldContext, useAcme, !pSslFile);
+        if (pSslFile && pSslAcme)
+            LS_NOTICE( "[%s] Using the configured SSL certificate files for [%s], "
+                       "the ACME certificate for %s is used only by its vhosts",
+                       getLogId(), pName, useAcme->getDomain());
+    }
     if (!pSslFile && !pSslAcme)
     {
         LS_NOTICE( "[%s] No SSL certificate configured for [%s]",
@@ -988,12 +1019,6 @@ int ConfigCtx::initOcspCachePath(const char *pBase)
         {
             if (getAbsolutePath(achBuf, "$SERVER_ROOT/tmp/ocspcache/") == -1)
                 return LS_FAIL;
-        }
-        if (GPath::createMissingPath(achBuf, 0700) == 0)
-        {
-            chown(achBuf,
-                    ServerProcessConfig::getInstance().getUid(),
-                    ServerProcessConfig::getInstance().getGid());
         }
         int off = 0;
         const char *pChroot = MainServerConfig::getInstance().getChroot();

@@ -104,11 +104,17 @@ class RewriteEngine : public TSingleton<RewriteEngine>
 public:
     ~RewriteEngine();
 
+    // depth counts the rule files being loaded around this one. When
+    // inVhRoot is set, the rules come from a file in the virtual host root
+    // or document root, and a RewriteFile in them must name a file there
+    // too.
     static int loadRewriteFile(char *path, RewriteRuleList *pRuleList,
                                const RewriteMapList *pMaps,
-                               HttpContext *pContext);
+                               HttpContext *pContext, int depth = 0,
+                               int inVhRoot = 0);
     static int parseRules(char *&pRules, RewriteRuleList *pRuleList,
-                          const RewriteMapList *pMapList, HttpContext *pContext);
+                          const RewriteMapList *pMapList, HttpContext *pContext,
+                          int depth = 0, int inVhRoot = 0);
     int processRuleSet(const RewriteRuleList *pRuleList, HttpSession *pSession,
                        const HttpContext *pContext, const HttpContext *pRootContext);
     const char *getResultURI()     {   return m_pSourceURL;    }

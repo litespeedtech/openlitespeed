@@ -1548,29 +1548,6 @@ static int persist_do(int persist_pid, int persisted,
 }
 
 
-static int writeall(int fd, const char *pBuf, int len)
-{
-    int left = len;
-    int ret;
-    while (left > 0)
-    {
-        ret = write(fd, pBuf, left);
-        if (ret == -1)
-        {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        if (ret > 0)
-        {
-            left -= ret;
-            pBuf += ret;
-        }
-    }
-    return len;
-}
-
-
 static int report_pid_to_parent(lscgid_t *pCGI, uint32_t pid)
 {
     if (s_not_lscgid)
@@ -1579,19 +1556,7 @@ static int report_pid_to_parent(lscgid_t *pCGI, uint32_t pid)
         return 0;
     }
     DEBUG_MESSAGE("report_pid_to_parent: %d\n", pid);
-    if (**pCGI->m_argv == '&')
-    {
-        static char shell_path[] = "/bin/sh";
-        static const char sHeader[] = "Status: 200\r\n\r\n";
-        writeall(STDOUT_FILENO, sHeader, sizeof(sHeader) - 1);
-        pCGI->m_pCGIDir = shell_path;
-        pCGI->m_argv[0] = shell_path;
-    }
-    else
-    {
-        //pCGI->m_argv[0] = strdup( pCGI->m_pCGIDir );
-        pCGI->m_argv[0] = pCGI->m_pCGIDir;
-    }
+    pCGI->m_argv[0] = pCGI->m_pCGIDir;
 
     /* CGI stdout is the response stream: no pid. */
     if (pCGI->m_data.m_type != LSCGID_TYPE_CGI)
@@ -2085,7 +2050,7 @@ static int persist_use_child(lscgid_t *pCGI)
     }
     if (!rc)
     {
-        rc = check_root_exec_path(pCGI);
+        rc = check_root_exec_path(pCGI, !s_not_lscgid);
         if (!rc)
             report_pid_to_parent(pCGI, getpid());
         if (!rc && pCGI->m_data.m_umask)

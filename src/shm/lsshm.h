@@ -97,6 +97,13 @@ public:
     static LsShm *open(const char *mapName, LsShmXSize_t initSize,
                        const char *pBaseDir = NULL, 
                        int mode = LSSHM_OPEN_STD, LsShmXSize_t addrMapSize = 0);
+    // Opens the map and lock files in dirfd (pDirPath names it in messages
+    // and the map registry). Both files must be single-link regular files
+    // owned by owner or root.
+    static LsShm *openAt(int dirfd, const char *pDirPath, const char *mapName,
+                         LsShmXSize_t initSize, uid_t owner,
+                         int mode = LSSHM_OPEN_STD,
+                         LsShmXSize_t addrMapSize = 0);
     
     int chperm(int uid, int gid, int mask);
     
@@ -296,6 +303,16 @@ private:
                             const char *pBaseDir, int mode);
     LsShmStatus_t   openShmFile();
     LsShmStatus_t   openLockShmFile(int mode);
+    static LsShm   *openImpl(const char *mapName, LsShmXSize_t initsize,
+                             const char *pBaseDir, int mode,
+                             LsShmXSize_t addrMapSize, int dirfd, uid_t owner);
+    int             fdName(char *pBuf, size_t size, const char *pExt,
+                           const char *pSuffix) const;
+    int             lockPath(char *pBuf, size_t size) const;
+    static int      ownerOk(int fd, uid_t owner);
+    int             openFile(const char *pPath, const char *pExt, int flags);
+    int             unlinkFile(const char *pPath, const char *pExt);
+    int             renameToBad(const char *pPath, const char *pExt);
 
     LsShmStatus_t   expandFile(LsShmOffset_t from, LsShmXSize_t incrSize);
     void            unmap();
@@ -322,6 +339,9 @@ private:
     LsShmStatus_t           m_status;
     char                   *m_pFileName;    // dir + mapName + ext
     int                     m_iFd;
+    int                     m_iDirFd;
+    uid_t                   m_ownerUid;
+    char                   *m_pRegKey;
     ls_shmlock_t           *m_pShmLock;
 
     LsShmMap               *x_pShmMap;

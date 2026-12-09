@@ -34,6 +34,7 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <string.h>
 #include <extensions/registry/extappregistry.h>
 
 
@@ -132,12 +133,13 @@ struct static_file_data_t
     static_file_data_t()
         : tmaccess(0)
         , pData(NULL)
-        {}
+        {   memset(&st, 0, sizeof(st));     }
     ~static_file_data_t();
 
     AutoStr2 url;
     time_t tmaccess;
     StaticFileCacheData *pData;
+    struct stat st;
 
 };
 
@@ -175,10 +177,12 @@ private:
     int8_t              m_iEarlyHints;
 
     uint32_t            m_iFeatures;
+    int                 m_iPendingRules;
 
     ContextTree         m_contexts;
     HttpContext         m_rootContext;
     AutoStr2            m_sVhRoot;
+    AutoStr2            m_sVhDomain;
     AccessCache        *m_pAccessCache;
     HotlinkCtrl        *m_pHotlinkCtrl;
     RealmMap            m_realmMap;
@@ -191,6 +195,7 @@ private:
     AutoStr2            m_sChroot;
     AutoStr             m_sNSConf2;
     int                 m_acme;
+    int                 m_acmeChallenge;    /* 0 default, 1 dns-01, 2 invalid */
     AutoStr2            m_acmeApi;
     AutoStr2            m_acmeEnv;
     int                 m_fileSsl;
@@ -234,6 +239,8 @@ public:
 
     void setVhRoot(const char *psVhRoot)  {   m_sVhRoot = psVhRoot;       }
     const AutoStr2 *getVhRoot() const      {   return &m_sVhRoot;          }
+    void setVhDomain(const char *pDomain)  {   m_sVhDomain = pDomain;      }
+    const AutoStr2 *getVhDomain() const    {   return &m_sVhDomain;        }
 
 //     const StringList* getIndexFileList() const
 //     {   return &m_indexFileList;  }
@@ -272,6 +279,10 @@ public:
     bool dirMatch(HttpContext * &pContext, const char *pURI, size_t iUriLen,
                   AutoStr2 *missingDir, AutoStr2 *missLoc) const;
     HttpContext *bestMatch(const char *pURI, size_t iUriLen);
+    void deferRules(HttpContext *pContext);
+    int  hasPendingRules() const            {   return m_iPendingRules > 0; }
+    void loadPendingRules(HttpContext *pContext);
+    int  loadDeferredRules(HttpContext *pContext, const RewriteMapList *pMapList);
 
     const HttpContext *matchLocation(const char *pURI, size_t iUriLen,
                                      int regex = 0) const;
@@ -439,6 +450,8 @@ public:
 
     void setAcme(int a)                 {   m_acme = a;                 }
     int getAcme()                       {   return m_acme;              }
+    void setAcmeChallenge(int c)        {   m_acmeChallenge = c;        }
+    int getAcmeChallenge()              {   return m_acmeChallenge;     }
     const char *getAcmeApi()            {   return m_acmeApi.c_str();   }
     void setAcmeApi(const char *p)      {   m_acmeApi = p;              }
     const char *getAcmeEnv()            {   return m_acmeEnv.c_str();   }
@@ -618,7 +631,8 @@ public:
 
     void enableAioLogging();
 
-    void addUrlStaticFileMatch(StaticFileCacheData *pData, const char *url, int urlLen);
+    void addUrlStaticFileMatch(StaticFileCacheData *pData, const char *url,
+                               int urlLen, const struct stat &st);
     int checkFileChanged(static_file_data_t *data, struct stat &sb);
     void removeurlStaticFile(static_file_data_t *data);
     static_file_data_t *getUrlStaticFileData(const char *url);

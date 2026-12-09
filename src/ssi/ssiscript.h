@@ -216,6 +216,8 @@ public:
     ~SsiScript();
 
     int parse(SsiTagConfig *pConfig, const char *pScriptPath);
+    // Parses the page from fd, an open copy of pScriptPath; fd stays open.
+    int parse(SsiTagConfig *pConfig, int fd, const char *pScriptPath);
 
 
 //     void setContent(VMemBuf *pBuf, int release)

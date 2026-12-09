@@ -33,11 +33,11 @@ inst_admin_php()
         
     if [ "x$OS" = "xLinux" ] ; then
         if [ "x$ARCH" = "xx86_64" ] ; then
-            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php http://www.litespeedtech.com/packages/lsphp5_bin/x86_64/lsphp5
+            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php https://www.litespeedtech.com/packages/lsphp5_bin/x86_64/lsphp5
         elif [ "x$ARCH" = "xaarch64" ] ; then
-            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php http://www.litespeedtech.com/packages/lsphp7_bin/aarch64/lsphp
+            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php https://www.litespeedtech.com/packages/lsphp7_bin/aarch64/lsphp
         else
-            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php http://www.litespeedtech.com/packages/lsphp5_bin/i386/lsphp5
+            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php https://www.litespeedtech.com/packages/lsphp5_bin/i386/lsphp5
         fi
         
         if [ $? = 0 ] ; then 
@@ -50,9 +50,9 @@ inst_admin_php()
 
     elif [ "x$OS" = "xFreeBSD" ] ; then
         if [ "x$(uname -m)" != "xamd64" ] ; then
-            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php http://www.litespeedtech.com/packages/lsphp5_bin/i386-freebsd/lsphp5
+            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php https://www.litespeedtech.com/packages/lsphp5_bin/i386-freebsd/lsphp5
         else
-            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php http://www.litespeedtech.com/packages/lsphp5_bin/x86_64-freebsd/lsphp5
+            $DLCMD $LSWS_HOME/admin/fcgi-bin/admin_php https://www.litespeedtech.com/packages/lsphp5_bin/x86_64-freebsd/lsphp5
         fi
        
         if [ $? = 0 ] ; then 
@@ -82,7 +82,7 @@ install_lsphp7_centos()
     ND=nd
     
     yum -y $action epel-release
-    rpm -Uvh http://rpms.litespeedtech.com/centos/litespeed-repo-1.3-1.el$REPO_OS_CODENAME.noarch.rpm
+    rpm -Uvh https://rpms.litespeedtech.com/centos/litespeed-repo-1.3-1.el$REPO_OS_CODENAME.noarch.rpm
     yum -y $action lsphp$LSPHPVER lsphp$LSPHPVER-common lsphp$LSPHPVER-gd lsphp$LSPHPVER-process lsphp$LSPHPVER-mbstring lsphp$LSPHPVER-mysql$ND lsphp$LSPHPVER-xml lsphp$LSPHPVER-mcrypt lsphp$LSPHPVER-pdo lsphp$LSPHPVER-imap lsphp$LSPHPVER-json
     
     if [ ! -f "$LSWS_HOME/lsphp$LSPHPVER/bin/lsphp" ] ; then
@@ -100,13 +100,13 @@ install_lsphp7_centos()
 
 install_lsphp7_debian()
 {
-    grep -Fq  "http://rpms.litespeedtech.com/debian/" /etc/apt/sources.list.d/lst_debian_repo.list
+    grep -Fq  "rpms.litespeedtech.com/debian/" /etc/apt/sources.list.d/lst_debian_repo.list
     if [ $? != 0 ] ; then
-        echo "deb http://rpms.litespeedtech.com/debian/ $REPO_OS_CODENAME main"  > /etc/apt/sources.list.d/lst_debian_repo.list
+        echo "deb https://rpms.litespeedtech.com/debian/ $REPO_OS_CODENAME main"  > /etc/apt/sources.list.d/lst_debian_repo.list
     fi
     
-    ${DLCMD} /etc/apt/trusted.gpg.d/lst_debian_repo.gpg http://rpms.litespeedtech.com/debian/lst_debian_repo.gpg
-    ${DLCMD} /etc/apt/trusted.gpg.d/lst_repo.gpg http://rpms.litespeedtech.com/debian/lst_repo.gpg
+    ${DLCMD} /etc/apt/trusted.gpg.d/lst_debian_repo.gpg https://rpms.litespeedtech.com/debian/lst_debian_repo.gpg
+    ${DLCMD} /etc/apt/trusted.gpg.d/lst_repo.gpg https://rpms.litespeedtech.com/debian/lst_repo.gpg
     apt-get -y update
     
     apt-get -y install lsphp$LSPHPVER lsphp$LSPHPVER-mysql lsphp$LSPHPVER-imap lsphp$LSPHPVER-common lsphp$LSPHPVER-curl lsphp$LSPHPVER-json
@@ -353,7 +353,7 @@ echo
 
 if [ "x$ADMIN_SSL" = "xyes" ] ; then
     echo "Admin SSL enabled!"
-    testMyIP
+    #testMyIP
     gen_selfsigned_cert_new 
     cp $LSINSTALL_DIR/${SSL_HOSTNAME}.crt $LSINSTALL_DIR/admin/conf/${SSL_HOSTNAME}.crt
     cp $LSINSTALL_DIR/${SSL_HOSTNAME}.key $LSINSTALL_DIR/admin/conf/${SSL_HOSTNAME}.key

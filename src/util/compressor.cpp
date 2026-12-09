@@ -17,12 +17,15 @@
 *****************************************************************************/
 #include <util/compressor.h>
 #include <util/vmembuf.h>
+#include <util/gpath.h>
 
 #include <lsr/ls_fileio.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 
 #define DEFAULT_FLUSH_WINDOW    2048
@@ -45,42 +48,66 @@ Compressor::~Compressor()
 int Compressor::processFile(int type, const char *pFileName,
                          const char *pCompressFileName)
 {
-    int fd;
-    int ret = 0;
-    fd = open(pFileName, O_RDONLY | O_NONBLOCK);
+    int fd = open(pFileName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd == -1)
         return LS_FAIL;
-    VMemBuf gzFile;
-    ret = gzFile.set(pCompressFileName, -1);
-    if (!ret)
+    if (!GPath::isSingleLinkRegular(fd))
     {
-        setCompressCache(&gzFile);
-        if (((ret = init(type, 6)) == 0) && ((ret = beginStream()) == 0))
+        ::close(fd);
+        errno = EACCES;
+        return LS_FAIL;
+    }
+    int dst = GPath::safeCreateFile(pCompressFileName, 0600);
+    int ret = (dst == -1) ? LS_FAIL : processFd(type, fd, dst);
+    if (dst != -1)
+        ::close(dst);
+    ::close(fd);
+    return ret;
+}
+
+
+int Compressor::processFd(int type, int srcFd, int dstFd)
+{
+    struct stat stSrc, stDst;
+    if (fstat(srcFd, &stSrc) == -1 || fstat(dstFd, &stDst) == -1)
+        return LS_FAIL;
+    if (stSrc.st_dev == stDst.st_dev && stSrc.st_ino == stDst.st_ino)
+    {
+        errno = EINVAL;
+        return LS_FAIL;
+    }
+    int fd = fcntl(dstFd, F_DUPFD_CLOEXEC, 0);
+    if (fd == -1)
+        return LS_FAIL;
+    VMemBuf out;
+    out.setFd(NULL, fd);
+    setCompressCache(&out);
+    int ret;
+    if (((ret = init(type, 6)) == 0) && ((ret = beginStream()) == 0))
+    {
+        char achBuf[16384];
+        int len;
+        while ((len = ls_fio_read(srcFd, achBuf, sizeof(achBuf))) > 0)
         {
-            int len;
-            char achBuf[16384];
-            while (true)
+            if (this->write(achBuf, len) != len)
             {
-                len = ls_fio_read(fd, achBuf, sizeof(achBuf));
-                if (len <= 0)
-                    break;
-                if (this->write(achBuf, len) != len)
-                {
-                    ret = -1;
-                    break;
-                }
+                ret = LS_FAIL;
+                break;
             }
+        }
+        if (len < 0)
+            ret = LS_FAIL;
+        if (!ret)
+        {
+            off_t size;
+            ret = endStream();
             if (!ret)
-            {
-                ret = endStream();
-                off_t size;
-                if (!ret)
-                    ret = gzFile.exactSize(&size);
-            }
-            gzFile.close();
+                ret = out.exactSize(&size);
         }
     }
-    ::close(fd);
+    m_iStreamStarted = 0;
+    setCompressCache(NULL);
+    out.close();
     return ret;
 }
 

@@ -499,6 +499,9 @@ SUITE(HttpHeaderTest)
         int valLen = 0;
         char sTestHdr[256];
 
+        // The connection header is built with the server; build it here so
+        // the result does not depend on which tests ran first.
+        HttpRespHeaders::buildCommonHeaders();
         h.reset();
         CHECK(h.add(HttpRespHeaders::H_SERVER, "UnitServer", 10) == 0);
         CHECK(h.add("Allow", 5, "*.*", 3) == 0);
@@ -519,7 +522,7 @@ SUITE(HttpHeaderTest)
         h.outputNonSpdyHeaders(&io);
         strcpy(sTestHdr,
                "HTTP/1.1 200 OK\r\nserver: UnitServer\r\nallow: *.*; .zip\r\n"
-               "date: A,B\r\naccept-ranges: \r\n\r\n");
+               "date: A,B\r\nconnection: close\r\n\r\n");
         CheckIoHeader(&io, sTestHdr, __PRETTY_FUNCTION__, __LINE__);
 
         CHECK(h.del(HttpRespHeaders::H_DATE) == 0);

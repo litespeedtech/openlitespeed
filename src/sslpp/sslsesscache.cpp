@@ -144,8 +144,12 @@ static int newSessionCb(SSL *pSSL, SSL_SESSION *pSess)
     unsigned char *pAsn1 = &data[sizeof(SslSessData_t)];
     SslSessData_t *pObj = (SslSessData_t *)data;
 
-    iDataLen = i2d_SSL_SESSION(pSess, &pAsn1);
-    assert((unsigned int)iDataLen <= sizeof(data) - sizeof(SslSessData_t));
+    iDataLen = i2d_SSL_SESSION(pSess, NULL);
+    if (iDataLen <= 0
+        || (size_t)iDataLen > sizeof(data) - sizeof(SslSessData_t))
+        return 0;
+    if (i2d_SSL_SESSION(pSess, &pAsn1) != iDataLen)
+        return 0;
     pObj->x_iValueLen = iDataLen;
     pObj->x_iExpireTime = DateTime::s_curTime + cache.getExpireSec();
 

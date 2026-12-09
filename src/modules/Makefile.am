@@ -12,7 +12,7 @@ libmodules_a_SOURCES = modgzip/modgzip.cpp \
 	cache/cache.cpp cache/cacheentry.cpp cache/cachehash.cpp cache/cachestore.cpp \
 	cache/ceheader.cpp cache/dirhashcacheentry.cpp cache/dirhashcachestore.cpp \
         cache/cacheconfig.cpp cache/cachectrl.cpp \
-        cache/cachemanager.cpp cache/shmcachemanager.cpp
+        cache/cachemanager.cpp cache/shmcachemanager.cpp cache/storedirs.cpp
 
 
 

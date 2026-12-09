@@ -515,7 +515,6 @@ class DTblDefBase extends ProductDTblDefBase
 	protected function add_S_SEC_CGI($id)
 	{
 		$attrs = [
-			self::NewTextAttr('cgidSock', DMsg::ALbl('l_cgidsock'), 'addr'),
 			self::NewIntAttr('maxCGIInstances', DMsg::ALbl('l_maxCGIInstances'), true, 1, 2000),
 			self::NewIntAttr('minUID', DMsg::ALbl('l_minuid'), true, 10),
 			self::NewIntAttr('minGID', DMsg::ALbl('l_mingid'), true, 5),

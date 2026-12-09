@@ -981,7 +981,16 @@ int ShmCacheManager::initTables(LsShmPool *pPool)
     return 0;
 }
 
-int ShmCacheManager::init(const char *pStoreDir)
+static LsShm *openShm(const char *pFileName, const char *pStoreDir,
+                      int dirfd, uid_t owner)
+{
+    if (dirfd >= 0)
+        return LsShm::openAt(dirfd, pStoreDir, pFileName, 40960, owner);
+    return LsShm::open(pFileName, 40960, pStoreDir);
+}
+
+
+int ShmCacheManager::init(const char *pStoreDir, int dirfd, uid_t owner)
 {
     LsShm *pShm;
     LsShmPool *pPool;
@@ -990,11 +999,11 @@ int ShmCacheManager::init(const char *pStoreDir)
     int ret = -1;
     for (attempts = 0; attempts < 3; ++attempts)
     {
-        pShm = LsShm::open(pFileName, 40960, pStoreDir);
+        pShm = openShm(pFileName, pStoreDir, dirfd, owner);
 
         if (!pShm)
         {
-            pShm = LsShm::open(pFileName, 40960, pStoreDir);
+            pShm = openShm(pFileName, pStoreDir, dirfd, owner);
             if (!pShm)
             {
                 logShmError();

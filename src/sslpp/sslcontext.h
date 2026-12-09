@@ -188,6 +188,7 @@ private:
     int setPrivateKeyFile(const char *pFile, int type);
     //Ron int checkPrivateKey();
     int  setSessionIdContext(unsigned char *sid, unsigned int len);
+    int  setClientVerifyIdContext(SslContextConfig *pConfig);
     long setOptions(long options);
     long getOptions();
     int setCipherList(const char *pList);

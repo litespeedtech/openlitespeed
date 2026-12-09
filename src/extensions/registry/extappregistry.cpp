@@ -28,6 +28,7 @@
 #include <main/mainserverconfig.h>
 #include <socket/gsockaddr.h>
 #include <util/autobuf.h>
+#include <util/daemonize.h>
 #include <util/hashstringmap.h>
 #include <util/rlimits.h>
 #include <util/staticobj.h>
@@ -48,6 +49,7 @@
 #include <lsdef.h>
 #include <extensions/scgi/scgiapp.h>
 #include <extensions/uwsgi/uwsgiapp.h>
+#include <pwd.h>
 #include <unistd.h>
 #include "../pidlist.h"
 
@@ -974,6 +976,17 @@ ExtWorker *ExtAppRegistry::configExtApp(const XmlNode *pNode, const HttpVHost *p
 
         if (iAutoStart)
         {
+            const char *extUser = pNode->getChildValue("extUser");
+            if (extUser)
+            {
+                gid_t gid;
+                struct passwd *pw = Daemonize::configUserGroup(extUser, NULL, gid);
+                if (pw && ServerProcessConfig::getInstance().isDedicatedWorkerUid(pw->pw_uid))
+                {
+                    LS_ERROR(&currentCtx, "extUser '%s' is reserved for server workers.", extUser);
+                    return NULL;
+                }
+            }
             if (ConfigCtx::getCurConfigCtx()->getAbsoluteFile(buf, pPath) != 0)
                 return NULL;
 

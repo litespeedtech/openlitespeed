@@ -26,6 +26,7 @@ SET(lsr_STAT_SRCS
    ls_mpscq.c
    ls_objarray.c
    ls_objpool.c
+   ls_odc.c
    ls_pcreg.c
    ls_pool.c
    ls_ptrlist.c

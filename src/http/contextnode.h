@@ -72,6 +72,7 @@ public:
     void setLabel(const char *l);
 
     void contextInherit(const HttpContext *pRootContext);
+    void inheritRewriteState();
 
     void setRelease(char r)                 {   m_iRelease = r;         }
     char getRelease() const                 {   return m_iRelease;      }

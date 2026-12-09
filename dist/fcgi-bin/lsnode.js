@@ -556,29 +556,70 @@ function getMaxIdleSecs() {
 }
 
 
-function watchIdle(server) {
+function watchIdle(isBusy) {
     // Exit once nothing has used the application for its max idle time; the
     // web server starts it again on the next request.  Busy means a request
     // whose response has not finished or an upgraded connection still open;
     // either one sets the time the idle period counts from, when it starts
     // and when it ends.
+    //
+    // Returns null when there is no max idle time.  Otherwise begin() marks
+    // the start of a request and returns the function that marks its end,
+    // touch() records a request whose end cannot be observed, and isBusy(),
+    // when given, is polled for work in progress.
     var maxIdleSecs = getMaxIdleSecs();
     if (!maxIdleSecs) {
-        return;
+        return null;
     }
     var active = 0;
     var lastActive = Date.now();
-    function track(emitter, events) {
+    function begin() {
         var done = false;
         active++;
         lastActive = Date.now();
-        function end() {
+        return function end() {
             if (!done) {
                 done = true;
                 active--;
                 lastActive = Date.now();
             }
+        };
+    }
+    function touch() {
+        lastActive = Date.now();
+    }
+    var wasBusy = false;
+    var timer = setInterval(function() {
+        // The first poll that finds the work finished also counts, so the
+        // idle period starts no earlier than the end of that work.
+        var busy = isBusy ? isBusy() : false;
+        if (busy || wasBusy) {
+            lastActive = Date.now();
         }
+        wasBusy = busy;
+        if (active > 0 || terminating ||
+            Date.now() - lastActive < maxIdleSecs * 1000) {
+            return;
+        }
+        clearInterval(timer);
+        console.error('lsnode: no request in ' + maxIdleSecs +
+                      ' seconds, exit.');
+        terminateSelf();
+    }, IDLE_CHECK_INTERVAL);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+    return { begin: begin, touch: touch };
+}
+
+
+function watchServerIdle(server) {
+    var idle = watchIdle(null);
+    if (!idle) {
+        return;
+    }
+    function track(emitter, events) {
+        var end = idle.begin();
         for (var i = 0; i < events.length; i++) {
             emitter.once(events[i], end);
         }
@@ -606,18 +647,149 @@ function watchIdle(server) {
         }
         return emit.apply(this, arguments);
     };
-    var timer = setInterval(function() {
-        if (active > 0 || terminating ||
-            Date.now() - lastActive < maxIdleSecs * 1000) {
-            return;
+}
+
+
+/*
+ * Bun.serve() binds the port or unix socket named in its options, but
+ * LiteSpeed only connects to LSNODE_SOCKET.  Serve the first call there
+ * instead, the way customListen() does for http.Server.listen().  Bun's
+ * node:http server is built on Bun.serve() too; it calls it after
+ * customListen() has claimed the socket, so that call and any later one are
+ * passed on unchanged.
+ *
+ * Bun cannot serve an inherited listener, so this applies only when the
+ * application binds LSNODE_SOCKET itself (LSNODE_BIND_SOCKET).
+ */
+function hookBunServe() {
+    var serve = Bun.serve;
+    var path = process.env.LSNODE_BIND_SOCKET ? process.env.LSNODE_SOCKET : null;
+    if (typeof serve !== 'function' || !path) {
+        return;
+    }
+    Bun.serve = function(options) {
+        if (LsNode.listenDone || !options ||
+            (typeof options !== 'object' && typeof options !== 'function')) {
+            return serve.apply(this, arguments);
         }
-        clearInterval(timer);
-        console.error('lsnode: no request in ' + maxIdleSecs +
-                      ' seconds, exit.');
-        terminateSelf();
-    }, IDLE_CHECK_INTERVAL);
-    if (typeof timer.unref === 'function') {
-        timer.unref();
+        LsNode.listenDone = true;
+        return bunListen(serve, options, path);
+    };
+}
+
+
+function bunListen(serve, options, path) {
+    // Inherit from the application's options instead of copying them: a
+    // framework object (Hono, Elysia) may define fetch() on its prototype.
+    var lsOptions = Object.create(options);
+    lsOptions.unix = path;
+    lsOptions.port = undefined;
+    lsOptions.hostname = undefined;
+    lsOptions.tls = undefined;
+
+    var server;
+    var idle = watchIdle(function() {
+        return server !== undefined &&
+            (server.pendingRequests > 0 || server.pendingWebSockets > 0);
+    });
+    if (idle) {
+        trackBunHandlers(lsOptions, options, idle.touch);
+    }
+
+    // Same socket handling as customListen(): drop a stale socket and bind it
+    // group-writable (0660) for the web server.
+    try { fs.unlinkSync(path); } catch (e) {}
+    var mask = process.umask(0o117);
+    try {
+        server = serve.call(Bun, lsOptions);
+    } finally {
+        process.umask(mask);
+    }
+    try { fs.chmodSync(path, 0o660); } catch (e) {}
+    watchListeningSocket(path, true);
+    return server;
+}
+
+
+function trackBunHandlers(target, options, touch) {
+    // Bun reports neither the start nor the end of a request.  A handler call
+    // marks the start, and its return, throw or the settling of the promise
+    // it returns marks the end; a synchronous handler blocks the idle poll,
+    // so only the end tells that it ran.  A response body still streaming
+    // after that keeps server.pendingRequests up, which the poll sees.  A
+    // static route (a Response, a file, an HTML import) is answered by Bun
+    // without running any handler, so its requests do not count as activity
+    // and do not hold off the idle exit.
+    function wrap(handler) {
+        return function() {
+            touch();
+            var result;
+            try {
+                result = handler.apply(this, arguments);
+            } finally {
+                touch();
+            }
+            if (result && typeof result.then === 'function') {
+                result.then(touch, touch);
+            }
+            return result;
+        };
+    }
+    if (typeof options.fetch === 'function') {
+        target.fetch = wrap(options.fetch);
+    }
+    var routes = options.routes;
+    if (!routes || typeof routes !== 'object') {
+        return;
+    }
+    var wrapped = {};
+    Object.keys(routes).forEach(function(route) {
+        var handler = routes[route];
+        if (typeof handler === 'function') {
+            wrapped[route] = wrap(handler);
+        } else if (handler && Object.getPrototypeOf(handler) === Object.prototype) {
+            // { GET: handler, POST: handler, ... }
+            var methods = {};
+            Object.keys(handler).forEach(function(method) {
+                methods[method] = typeof handler[method] === 'function'
+                    ? wrap(handler[method]) : handler[method];
+            });
+            wrapped[route] = methods;
+        } else {
+            wrapped[route] = handler;
+        }
+    });
+    target.routes = wrapped;
+}
+
+
+function bunDefaultHandler(app) {
+    // Run directly, Bun serves a default export that has a fetch() handler;
+    // the default export of a CommonJS module is module.exports.
+    var candidates = [app && app.default, app];
+    for (var i = 0; i < candidates.length; i++) {
+        var c = candidates[i];
+        if (c && (typeof c === 'object' || typeof c === 'function') &&
+            typeof c.fetch === 'function') {
+            return c;
+        }
+    }
+    return null;
+}
+
+
+function serveApplication(app) {
+    if (LsNode.listenDone || !app) {
+        return;
+    }
+    if (typeof app.listen === "function") {
+        app.listen(3000);
+    }
+    if (!LsNode.listenDone && process.versions.bun) {
+        var handler = bunDefaultHandler(app);
+        if (handler) {
+            Bun.serve(handler);
+        }
     }
 }
 
@@ -743,11 +915,10 @@ function startApplication() {
     http.Server.prototype.realListen = http.Server.prototype.listen;
     http.Server.prototype.listen = customListen;
     http.Server.prototype.address = lsnode_address;
-    var app = require(startupFile);
-    if (!LsNode.listenDone) {
-        if (typeof app.listen === "function")
-            app.listen(3000);
+    if (process.versions.bun) {
+        hookBunServe();
     }
+    serveApplication(require(startupFile));
 }
 
 
@@ -801,7 +972,7 @@ function customListen(port) {
     if (arguments.length > 1 && typeof(arguments[arguments.length - 1]) == 'function') {
         callback = arguments[arguments.length - 1];
     }
-    watchIdle(server);
+    watchServerIdle(server);
     server.once('error', onListenError);
     var lsBindMask;
     var lsBindPath = process.env.LSNODE_BIND_SOCKET

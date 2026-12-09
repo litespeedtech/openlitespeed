@@ -519,6 +519,7 @@ int FcgiConnection::processManagementRec(char *pBuf, int size)
             m_bufRec.append("", 1);   //pad a '\0'
             char *p = m_bufRec.begin();
             int used = 0;
+            size = m_iContentLen;
             char *pName;
             char *pValue;
             int nameLen;

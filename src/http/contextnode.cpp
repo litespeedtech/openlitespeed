@@ -108,6 +108,21 @@ void ContextNode::setChildrenParentContext(const HttpContext *pOldParent,
 }
 
 
+void ContextNode::inheritRewriteState()
+{
+    if (!m_pChildren)
+        return;
+    ChildNodeList::iterator iter = m_pChildren->begin();
+    while (iter != m_pChildren->end())
+    {
+        if (iter.second()->m_pContext)
+            iter.second()->m_pContext->refreshRewriteState();
+        iter.second()->inheritRewriteState();
+        iter = m_pChildren->next(iter);
+    }
+}
+
+
 void ContextNode::contextInherit(const HttpContext *pRootContext)
 {
     if (m_pContext)

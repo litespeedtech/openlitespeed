@@ -2124,6 +2124,9 @@ int HttpSession::processVHostRewrite()
 {
     const HttpContext *pContext = &(m_request.getVHost()->getRootContext());
     int ret = 0;
+    if (pContext->isRulesPending())
+        ((HttpVHost *)m_request.getVHost())->loadPendingRules(
+            (HttpContext *)pContext);
     m_request.orContextState(PROCESS_CONTEXT);
     if ((!m_request.getContextState(SKIP_REWRITE))
         && pContext->rewriteEnabled() & REWRITE_ON)
@@ -2478,6 +2481,11 @@ int HttpSession::processContextRewrite()
         return 0;
     }
 
+    //Regex contexts are not matched by bestMatch().
+    if (m_request.getVHost()->hasPendingRules())
+        ((HttpVHost *)m_request.getVHost())->loadPendingRules(
+            (HttpContext *)pContext);
+
     while ((!pContext->hasRewriteConfig())
             && (pContext->getParent())
             && (pContext->getParent() != pVHostRoot))
@@ -2711,11 +2719,22 @@ int HttpSession::getParsedScript(SsiScript *&pScript)
 {
     int ret;
     const AutoStr2 *pPath = m_request.getRealPath();
+    int fd = m_request.transferReqFileFd();
+    int parseFd = (fd != -1) ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (fd != -1 && parseFd == -1)
+    {
+        close(fd);
+        return SC_500;
+    }
     ret = setUpdateStaticFileCache(pPath->c_str(),
                                    pPath->len(),
-                                   m_request.transferReqFileFd(), m_request.getFileStat());
+                                   fd, m_request.getFileStat());
     if (ret)
+    {
+        if (parseFd != -1)
+            close(parseFd);
         return ret;
+    }
 
     StaticFileCacheData *pCache = m_sendFileInfo.getFileData();
     pScript = pCache->getSsiScript();
@@ -2725,7 +2744,10 @@ int HttpSession::getParsedScript(SsiScript *&pScript)
         SsiTagConfig *pTagConfig = NULL;
         if (m_request.getVHost())
             pTagConfig = m_request.getVHost()->getSsiTagConfig();
-        ret = pScript->parse(pTagConfig, pCache->getKey());
+        if (parseFd != -1)
+            ret = pScript->parse(pTagConfig, parseFd, pCache->getKey());
+        else
+            ret = pScript->parse(pTagConfig, pCache->getKey());
         if (ret == -1)
         {
             delete pScript;
@@ -2734,6 +2756,8 @@ int HttpSession::getParsedScript(SsiScript *&pScript)
         else
             pCache->setSsiScript(pScript);
     }
+    if (parseFd != -1)
+        close(parseFd);
     return 0;
 }
 
@@ -2883,12 +2907,15 @@ int HttpSession::handlerProcess(const HttpHandler *pHandler)
     if (testFlag(HSF_REQ_WAIT_FULL_BODY | HSF_REQ_BODY_DONE) ==
         HSF_REQ_WAIT_FULL_BODY)
     {
-        // A throttled retry passed the limit but the body is incomplete:
-        // go back to body reading so onReadEx() drains it and reqBodyDone()
-        // resumes here. Staying in HSS_THROTTLING drops read interest, and
-        // a fully buffered H2 body never gets another read event.
+        // Read interest is off while throttled, so body data or end of
+        // stream that already arrived will not raise another read event.
+        // Read it now, the same way onReadEx() would.
         if (getState() == HSS_THROTTLING)
+        {
             setState(HSS_READING_BODY);
+            if (readReqBodyAndContinue() || testFlag(HSF_REQ_BODY_DONE))
+                return 0;
+        }
         getStream()->wantRead(1);
         return 0;
     }
@@ -3248,6 +3275,37 @@ int HttpSession::buildErrorResponse(const char *errMsg)
 }
 
 
+/**
+ * Reads available request body data, and runs the state machine once the
+ * body is complete. Errors are sent here.
+ * Returns 0, the error status that was sent, or LS_AGAIN while the handler
+ * is being cleaned up before the error is sent.
+ */
+int HttpSession::readReqBodyAndContinue()
+{
+    int ret = readReqBody();
+    if (ret > 0)
+    {
+        // The body was rejected mid-stream; a handler may already be
+        // running against it. Tear it down before sending the error so
+        // we do not race a live backend or multi-threaded module.
+        if (m_pHandler && cleanUpHandler(HSPS_HTTP_ERROR) == LS_AGAIN)
+            return LS_AGAIN;
+        setProcessState(HSPS_HTTP_ERROR);
+        if (getStream()->getState() < HIOS_SHUTDOWN)
+            httpError(ret);
+        return ret;
+    }
+    //TODO: This is a temp fix.  Cannot put smProcessReq in reqBodyDone
+    // because it will call state machine twice, results in seg fault.
+    // Basically, need to call state machine once it's finished reading
+    if (m_processState == HSPS_HKPT_RCVD_REQ_BODY_PROCESSING
+        || m_processState == HSPS_HKPT_RCVD_REQ_BODY)
+        smProcessReq();
+    return 0;
+}
+
+
 int HttpSession::onReadEx()
 {
     //printf( "^^^HttpSession::onRead()!\n" );
@@ -3278,6 +3336,8 @@ int HttpSession::onReadEx()
         break;
 
     case HSS_COMPLETE:
+        // nextRequest() resumes reading or closes the connection.
+        getStream()->wantRead(0);
         break;
 
     case HSS_READING_BODY:
@@ -3286,27 +3346,9 @@ int HttpSession::onReadEx()
         if (m_request.getBodyBuf() && !testFlag(HSF_REQ_BODY_DONE)
             && !(m_iFlag & HSF_HANDLER_DONE))
         {
-            ret = readReqBody();
-            if (ret > 0)
-            {
-                // The body was rejected mid-stream; a handler may already be
-                // running against it. Tear it down before sending the error so
-                // we do not race a live backend or multi-threaded module.
-                if (m_pHandler && cleanUpHandler(HSPS_HTTP_ERROR) == LS_AGAIN)
-                    return 0;
-                setProcessState(HSPS_HTTP_ERROR);
-                if (getStream()->getState() < HIOS_SHUTDOWN)
-                    httpError(ret);
-                break;
-            }
-            //TODO: This is a temp fix.  Cannot put smProcessReq in reqBodyDone
-            // because it will call state machine twice, results in seg fault.
-            // Basically, need to call state machine once it's finished reading
-            if (m_processState == HSPS_HKPT_RCVD_REQ_BODY_PROCESSING
-                || m_processState == HSPS_HKPT_RCVD_REQ_BODY)
-                ret = smProcessReq();
-            //if (( !ret )&& testFlag( HSF_REQ_BODY_DONE ))
-            //    ret = resumeHandlerProcess();
+            ret = readReqBodyAndContinue();
+            if (ret == LS_AGAIN)
+                return 0;
             break;
         }
         else
@@ -3396,7 +3438,8 @@ int HttpSession::doWrite()
             {
                 host->addUrlStaticFileMatch(m_sendFileInfo.getFileData(),
                                             getReq()->getUrlStaticFileCacheKey(),
-                                            getReq()->getUrlStaticFileCacheKeyLen());
+                                            getReq()->getUrlStaticFileCacheKeyLen(),
+                                            getReq()->getFileStat());
                 LS_DBG_L( getLogSession(), "[static file cache] create cache." );
             }
             setFlag(HSF_SAVE_STX_FILE_CACHE, 0);
@@ -4701,6 +4744,7 @@ int HttpSession::endResponse(int success)
     if (getFlag2(HSF2_EXEC_EXT_CMD))
     {
         clearFlag2(HSF2_EXEC_EXT_CMD);
+        clearFlag(HSF_HANDLER_DONE);
         resumeSSI();
         return 0;
     }
@@ -4831,10 +4875,14 @@ inline void HttpSession::markComplete(bool nowait)
         incReqProcessed();
     }
     if (!(m_iFlag & HSF_SUB_SESSION))
-        EvtcbQue::getInstance().schedule(call_nextRequest,
-                                        this,
-                                        getSn(),
-                                        NULL, nowait);
+    {
+        if (nowait)
+            EvtcbQue::getInstance().schedule_nowait(call_nextRequest, this,
+                                                    getSn(), NULL);
+        else
+            EvtcbQue::getInstance().schedule(call_nextRequest, this,
+                                             getSn(), NULL);
+    }
 }
 
 

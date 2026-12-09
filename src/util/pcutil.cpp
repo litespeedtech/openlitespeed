@@ -27,6 +27,7 @@
 #include <sched.h>
 #define _GNC_SOURCE
 #include <pthread.h>
+#include <sys/syscall.h>
 #endif
 
 #ifdef __FreeBSD__
@@ -130,3 +131,19 @@ void PCUtil::setCpuAffinityAll()
     setCpuAffinity(&s_maskAll);
 }
 
+
+void PCUtil::closeFdsFrom(int lowFd)
+{
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, lowFd, ~0U, 0) == 0)
+        return;
+#elif defined(__FreeBSD__)
+    closefrom(lowFd);
+    return;
+#endif
+    long maxFd = sysconf(_SC_OPEN_MAX);
+    if (maxFd < 0)
+        maxFd = 65536;
+    for (long i = lowFd; i < maxFd; ++i)
+        close(i);
+}

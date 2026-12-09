@@ -40,8 +40,10 @@
 
 #include "staticfilecachedata.h"
 #include <log4cxx/logger.h>
+#include <lsr/ls_fcntl.h>
 #include <lsr/ls_fileio.h>
 #include <lsr/ls_hash.h>
+#include <lsr/ls_odc.h>
 #include <lsr/ls_strtool.h>
 #include <lsr/ls_xpool.h>
 #include <h2/h2connection.h>
@@ -57,7 +59,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -86,10 +87,6 @@
 #define URL_INDEX_PAD 32
 
 #ifdef __linux__
-#ifndef O_PATH
-#define O_PATH 010000000
-#endif
-
 #define LS_RESOLVE_NO_MAGICLINKS 0x02
 #define LS_RESOLVE_NO_SYMLINKS   0x04
 #define LS_RESOLVE_BENEATH       0x08
@@ -104,6 +101,24 @@ struct ls_open_how
 //Request path resolution is single-threaded per worker.  Once an old kernel
 //reports ENOSYS, avoid repeating that failed syscall on every cache miss.
 static int s_openat2Available = 1;
+
+
+static int openWithResolve(int baseFd, const char *path, int flags,
+                           unsigned resolve)
+{
+    if (!s_openat2Available)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct ls_open_how how = {};
+    how.flags = flags;
+    how.resolve = resolve;
+    int fd = syscall(SYS_openat2, baseFd, path, &how, sizeof(how));
+    if (fd == -1 && errno == ENOSYS)
+        s_openat2Available = 0;
+    return fd;
+}
 
 
 static int openNoSymlinkAt(int baseFd, const char *pPath)
@@ -193,20 +208,6 @@ static int staticFileOpenError(int err)
 }
 
 
-static int getFdPath(int fd, char *pBuf, int bufLen)
-{
-    char fdPath[64];
-    int len = snprintf(fdPath, sizeof(fdPath), "/proc/self/fd/%d", fd);
-    if (len <= 0 || len >= (int)sizeof(fdPath))
-        return LS_FAIL;
-    len = readlink(fdPath, pBuf, bufLen - 1);
-    if (len <= 0 || len >= bufLen - 1)
-        return LS_FAIL;
-    pBuf[len] = 0;
-    return len;
-}
-
-
 static int isPathWithin(const char *pPath, int pathLen,
                         const char *pRoot, int rootLen)
 {
@@ -221,6 +222,8 @@ static int isPathWithin(const char *pPath, int pathLen,
 static int isPathWithinConfiguredRoot(const char *pPath, int pathLen,
                                       const char *pRoot, int rootLen)
 {
+    if (!pRoot || rootLen == 0)
+        return 0;
     if (isPathWithin(pPath, pathLen, pRoot, rootLen))
         return 1;
     char resolved[MAX_BUF_SIZE];
@@ -263,6 +266,136 @@ static int isPathWithinTrustedRoot(const char *pPath, int pathLen,
                                       pContext->getLocation(),
                                       pContext->getLocationLen());
 }
+
+#ifdef __linux__
+//Return the length of a configured root in the physical spelling of path.
+static int physicalRootPrefix(const char *path, int len, const char *root)
+{
+    if (!root || !*root)
+        return 0;
+    char physical[PATH_MAX];
+    if (!realpath(root, physical))
+        return 0;
+    int n = strlen(physical);
+    return isPathWithin(path, len, physical, n) ? n : 0;
+}
+
+
+//A relative link between vhost subdirectories, e.g. Laravel's
+//public/storage -> ../storage/app/public, resolves beneath the vhost root
+//in one lookup.
+static int openBeneathVhRoot(const char *pPath, int pathLen,
+                             const char *pBase, const AutoStr2 *pVhRoot)
+{
+    const char *pRoot = pVhRoot->c_str();
+    int rootLen = pVhRoot->len();
+    while (rootLen > 1 && pRoot[rootLen - 1] == '/')
+        --rootLen;
+    if (rootLen <= 1 || rootLen >= PATH_MAX || pBase - pPath <= rootLen
+        || !isPathWithin(pPath, pathLen, pRoot, rootLen))
+    {
+        errno = EXDEV;
+        return -1;
+    }
+    char root[PATH_MAX];
+    memcpy(root, pRoot, rootLen);
+    root[rootLen] = 0;
+    int rootFd = ::open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+        return -1;
+    int fd = openWithResolve(rootFd, pPath + rootLen + 1,
+                             O_RDONLY | O_CLOEXEC | O_NONBLOCK,
+                             LS_RESOLVE_BENEATH | LS_RESOLVE_NO_MAGICLINKS);
+    int err = errno;
+    close(rootFd);
+    errno = err;
+    return fd;
+}
+
+
+static int openWithoutLinks(int dirFd, const char *path, int flags)
+{
+    unsigned resolve = LS_RESOLVE_NO_SYMLINKS;
+    if (dirFd != AT_FDCWD)
+        resolve |= LS_RESOLVE_BENEATH;
+    int fd = openWithResolve(dirFd, path, flags | O_CLOEXEC, resolve);
+    if (fd != -1 || (errno != ENOSYS && errno != EINVAL))
+        return fd;
+    if (dirFd != AT_FDCWD)
+        return openNoSymlinkAt(dirFd, path);
+    if (flags & O_DIRECTORY)
+        return ls_odc_open_dir(path, strlen(path), LS_ODC_LINK_NEVER);
+    return ls_odc_open_file(path, strlen(path), LS_ODC_LINK_NEVER);
+}
+
+
+//If this lookup succeeds, the pathname is already in physical form.
+static int openDirectStaticFile(const char *path)
+{
+    if (*path != '/' || strstr(path, "//") || strstr(path, "/."))
+        return -1;
+    return openWithResolve(AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC
+                           | O_NOCTTY, LS_RESOLVE_NO_SYMLINKS);
+}
+
+
+//realpath supplies a candidate name. Open its components without following
+//links and bind it to the request fd before using it for a policy decision.
+static int openCheckedStaticFile(const char *path, const HttpVHost *vhost,
+                                 const HttpContext *context, DeniedDir *denied,
+                                 bool mappedBeneathRoot)
+{
+    if (mappedBeneathRoot && (!vhost->restrained()
+        || isPathWithinTrustedRoot(path, strlen(path), vhost, context)))
+    {
+        int direct = openDirectStaticFile(path);
+        if (direct != -1)
+        {
+            if (!denied || !denied->isDenied(path))
+                return direct;
+            close(direct);
+            errno = EACCES;
+            return -1;
+        }
+    }
+    char physical[PATH_MAX];
+    if (!realpath(path, physical))
+        return -1;
+    if (denied && denied->isDenied(physical))
+    {
+        errno = EACCES;
+        return -1;
+    }
+    const int flags = O_RDONLY | O_NONBLOCK | O_NOCTTY;
+    if (!vhost->restrained())
+        return openWithoutLinks(AT_FDCWD, physical, flags);
+
+    int len = strlen(physical);
+    int rootLen = physicalRootPrefix(physical, len, vhost->getDocRoot()->c_str());
+    if (!rootLen)
+        rootLen = physicalRootPrefix(physical, len, vhost->getVhRoot()->c_str());
+    if (!rootLen)
+        rootLen = physicalRootPrefix(physical, len,
+                                     getTrustedPathContext(context)->getLocation());
+    if (!rootLen)
+    {
+        errno = EACCES;
+        return -1;
+    }
+    if (rootLen == 1 || rootLen == len)
+        return openWithoutLinks(AT_FDCWD, physical, flags);
+    physical[rootLen] = 0;
+    int rootFd = openWithoutLinks(AT_FDCWD, physical, O_PATH | O_DIRECTORY);
+    if (rootFd == -1)
+        return -1;
+    int fd = openWithoutLinks(rootFd, physical + rootLen + 1, flags);
+    int err = errno;
+    close(rootFd);
+    errno = err;
+    return fd;
+}
+#endif
+
 
 static int parseContentLength(const char *pCur, const char *pEnd,
                               off_t &contentLen)
@@ -775,7 +908,8 @@ static char *escape_req_query(char *p, const char *query, int queryLen)
 
 
 HttpReq::HttpReq()
-    : m_pSslConn(NULL)
+    : m_pVHostMap(NULL)
+    , m_pSslConn(NULL)
     , m_headerBuf(HEADER_BUF_INIT_SIZE)
     , m_fdReqFile(-1)
     , m_lastStatPath("")
@@ -803,6 +937,7 @@ HttpReq::HttpReq()
     m_iBodyType = REQ_BODY_UNKNOWN;
     m_cookies.init();
     m_pUrlStaticFileData = NULL;
+    memset(&m_fileStat, 0, sizeof(m_fileStat));
     m_pEncodedURI = NULL;
     m_pLogSession = NULL;
     m_pILog = NULL;
@@ -868,6 +1003,7 @@ void HttpReq::reset(int discard)
     m_pRange = NULL;
     m_lastStatPath.setStr("");
     m_pUrlStaticFileData = NULL;
+    memset(&m_fileStat, 0, sizeof(m_fileStat));
     m_pEncodedURI = NULL;
     m_iBodyType = REQ_BODY_UNKNOWN;
     m_multipartBodyGuard.reset();
@@ -3510,6 +3646,7 @@ int HttpReq::processURIEx(const char *pURI, int uriLen, int &cacheable)
         //Serve the cached entry; a real path left from before an internal
         //redirect names another file.
         m_pRealPath = NULL;
+        m_fileStat = m_pUrlStaticFileData->st;
         return 0;
     }
     else if (m_pContext)
@@ -3696,6 +3833,7 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
         if (m_pVHost->checkFileChanged(m_pUrlStaticFileData, m_fileStat) == 0)
         {
             m_pUrlStaticFileData->tmaccess = DateTime::s_curTime;
+            m_pUrlStaticFileData->st = m_fileStat;
             m_pRealPath = NULL;
             return 0;
         }
@@ -3703,7 +3841,8 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
             m_pUrlStaticFileData = NULL;
     }
 
-    if (m_pHttpHandler->getType() == HandlerType::HT_NULL)
+    if (m_pHttpHandler->getType() == HandlerType::HT_NULL
+        || m_pHttpHandler->getType() == HandlerType::HT_SSI)
     {
         ret = openStaticFileFd(pBuf, p - pBuf, pBegin);
         if (ret)
@@ -3718,147 +3857,70 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
 int HttpReq::openStaticFileFd(const char *pPath, int pathLen,
                               const char *pBegin)
 {
-    HttpServerConfig &httpServConf = HttpServerConfig::getInstance();
-    int restrained = m_pVHost->restrained();
-    int enforceRoot = restrained
-                      || m_pVHost->followSymLink() == LS_NEVER_FOLLOW;
-    int checkDenied = httpServConf.checkDeniedSymLink();
     int fd = -1;
-    int baseFd = -1;
 #ifdef __linux__
-    int needFdPath = checkDenied;
-#else
-    int needFdPath = 0;
-#endif
-    int err = 0;
-
-    while (pBegin > pPath && *pBegin != '/')
-        --pBegin;
-
-#ifdef __linux__
-    if (enforceRoot)
+    HttpServerConfig &conf = HttpServerConfig::getInstance();
+    DeniedDir *denied = conf.checkDeniedSymLink() ? conf.getDeniedDir() : NULL;
+    bool verifyPath = denied && !denied->empty();
+    bool neverFollow = m_pVHost->followSymLink() == LS_NEVER_FOLLOW;
+    if (m_pVHost->restrained() || neverFollow)
     {
+        while (pBegin > pPath && *pBegin != '/')
+            --pBegin;
         int baseLen = pBegin - pPath + 1;
-        if (baseLen <= 0 || baseLen >= MAX_BUF_SIZE || baseLen > pathLen)
+        char basePath[PATH_MAX];
+        if (baseLen <= 0 || baseLen >= (int)sizeof(basePath) || baseLen > pathLen)
             return SC_500;
-        char basePath[MAX_BUF_SIZE];
         memcpy(basePath, pPath, baseLen);
         basePath[baseLen] = 0;
-
-        baseFd = ::open(basePath, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        int baseFd = ::open(basePath, O_PATH | O_DIRECTORY | O_CLOEXEC);
         if (baseFd == -1)
             return staticFileOpenError(errno);
 
-        struct ls_open_how how;
-        memset(&how, 0, sizeof(how));
-        how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
-        how.resolve = LS_RESOLVE_BENEATH | LS_RESOLVE_NO_MAGICLINKS;
-        if (m_pVHost->followSymLink() == LS_NEVER_FOLLOW)
-            how.resolve |= LS_RESOLVE_NO_SYMLINKS;
-        if (s_openat2Available)
-            fd = syscall(SYS_openat2, baseFd, pBegin + 1,
-                         &how, sizeof(how));
+        if (neverFollow)
+            fd = openWithoutLinks(baseFd, pBegin + 1, O_RDONLY | O_NONBLOCK | O_NOCTTY);
         else
+            fd = openWithResolve(baseFd, pBegin + 1, O_RDONLY | O_CLOEXEC | O_NONBLOCK,
+                                 LS_RESOLVE_BENEATH | LS_RESOLVE_NO_MAGICLINKS);
+        int err = errno;
+        close(baseFd);
+        if (fd == -1 && err == EXDEV && !neverFollow && !verifyPath)
         {
-            fd = -1;
-            errno = ENOSYS;
+            fd = openBeneathVhRoot(pPath, pathLen, pBegin, m_pVHost->getVhRoot());
+            err = errno;
         }
         if (fd == -1)
         {
-            err = errno;
-            if (err == ENOSYS)
-                s_openat2Available = 0;
-            if (err == ENOSYS || err == EINVAL
-                || (err == EXDEV && restrained
-                    && m_pVHost->followSymLink() != LS_NEVER_FOLLOW))
-                needFdPath = 1;
+            if (!neverFollow && (err == EXDEV || err == ENOSYS || err == EINVAL))
+                verifyPath = true;
             else
-            {
-                close(baseFd);
                 return staticFileOpenError(err);
+        }
+    }
+    else if (verifyPath)
+    {
+        fd = openDirectStaticFile(pPath);
+        if (fd != -1)
+        {
+            if (denied->isDenied(pPath))
+            {
+                close(fd);
+                return SC_403;
             }
+            verifyPath = false;
         }
     }
+    bool mappedBeneathRoot = fd != -1;
 #endif
-
     if (fd == -1)
-    {
-#ifdef __linux__
-        if (baseFd != -1
-            && m_pVHost->followSymLink() == LS_NEVER_FOLLOW)
-            fd = openNoSymlinkAt(baseFd, pBegin + 1);
-        else
-#endif
-        fd = ::open(pPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd == -1)
-        {
-            err = errno;
-            if (baseFd != -1)
-                close(baseFd);
-            return staticFileOpenError(err);
-        }
-    }
-
-    char filePath[MAX_BUF_SIZE];
-    int filePathLen = 0;
-    if (needFdPath)
-    {
-        filePathLen = getFdPath(fd, filePath, sizeof(filePath));
-        if (filePathLen == LS_FAIL)
-        {
-            close(fd);
-            if (baseFd != -1)
-                close(baseFd);
-            return SC_500;
-        }
-    }
-
-    if (restrained && needFdPath
-        && !isPathWithinTrustedRoot(filePath, filePathLen,
-                                    m_pVHost, m_pContext))
-    {
-        LS_INFO(getLogSession(),
-                "Opened path [%s] is beyond restrained VHOST root [%s]",
-                filePath, m_pVHost->getVhRoot()->c_str());
-        close(fd);
-        close(baseFd);
-        return SC_403;
-    }
-
-    if (!restrained && enforceRoot && needFdPath)
-    {
-        char basePath[MAX_BUF_SIZE];
-        int basePathLen = getFdPath(baseFd, basePath, sizeof(basePath));
-        if (basePathLen == LS_FAIL
-            || !isPathWithin(filePath, filePathLen, basePath, basePathLen))
-        {
-            LS_INFO(getLogSession(),
-                    "Opened path [%s] is beyond trusted root [%s]",
-                    filePath, basePathLen == LS_FAIL ? "unknown" : basePath);
-            close(fd);
-            close(baseFd);
-            return SC_403;
-        }
-    }
-
-    if (checkDenied && needFdPath
-        && httpServConf.getDeniedDir()->isDenied(filePath))
-    {
-        LS_INFO(getLogSession(),
-                "Opened path [%s] is in access denied list.", filePath);
-        close(fd);
-        if (baseFd != -1)
-            close(baseFd);
-        return SC_403;
-    }
-
-    if (baseFd != -1)
-        close(baseFd);
+        fd = ::open(pPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd == -1)
+        return staticFileOpenError(errno);
 
     struct stat st;
     if (fstat(fd, &st) == -1)
     {
-        err = errno;
+        int err = errno;
         close(fd);
         return staticFileOpenError(err);
     }
@@ -3867,7 +3929,28 @@ int HttpReq::openStaticFileFd(const char *pPath, int pathLen,
         close(fd);
         return SC_403;
     }
-
+#ifdef __linux__
+    if (verifyPath)
+    {
+        int checked = openCheckedStaticFile(pPath, m_pVHost, m_pContext,
+                                            denied, mappedBeneathRoot);
+        struct stat checkedStat;
+        int err = 0;
+        if (checked == -1 || fstat(checked, &checkedStat) == -1)
+            err = errno;
+        else if (checkedStat.st_dev != st.st_dev || checkedStat.st_ino != st.st_ino)
+            err = EACCES;
+        close(fd);
+        if (err)
+        {
+            if (checked != -1)
+                close(checked);
+            return staticFileOpenError(err);
+        }
+        fd = checked;
+        st = checkedStat;
+    }
+#endif
     if (m_fdReqFile != -1)
         close(m_fdReqFile);
     m_fdReqFile = fd;
@@ -4080,8 +4163,12 @@ void HttpReq::fixRailsPathInfo()
 {
     m_iScriptNameLen = m_pContext->getParent()->getURILen() - 1;
 
-    ls_str_set(&m_pathInfo, (char *)getOrgURI() + m_iScriptNameLen,
-               getOrgReqURILen() - m_iScriptNameLen);
+    int orgURILen = getOrgURILen();
+    int pathInfoOff = m_iScriptNameLen;
+    if (pathInfoOff > orgURILen)
+        pathInfoOff = orgURILen;
+    ls_str_set(&m_pathInfo, (char *)getOrgURI() + pathInfoOff,
+               orgURILen - pathInfoOff);
 }
 
 
@@ -4272,22 +4359,17 @@ int HttpReq::checkHotlink(const HotlinkCtrl *pHLC, const char *pSuffix)
         (pHLC->getSuffixList()->find(pSuffix) == NULL))
         return 0;
     int ret = 0;
-    char chNULL = 0;
-    char *pRef = (char *)getHeader(HttpHeader::H_REFERER);
-    if (*pRef)
+    const char *pRef = getHeader(HttpHeader::H_REFERER);
+    const char *pRefEnd = pRef + getHeaderLen(HttpHeader::H_REFERER);
+    const char *pRefHost = NULL;
+    const char *pRefHostEnd;
+    if (pRefEnd - pRef >= 7)
     {
-        char *p = (char *)memchr(pRef + 4, ':', 2);
-        if (!p)
-            pRef = &chNULL;
-        else
-        {
-            if ((*(++p) != '/') || (*(++p) != '/'))
-                pRef = &chNULL;
-            else
-                pRef = p + 1;
-        }
+        const char *p = (const char *)memchr(pRef + 4, ':', 2);
+        if (p && pRefEnd - p >= 3 && p[1] == '/' && p[2] == '/')
+            pRefHost = p + 3;
     }
-    if (!*pRef)
+    if (!pRefHost)
     {
         if (!pHLC->allowDirectAccess())
         {
@@ -4298,29 +4380,32 @@ int HttpReq::checkHotlink(const HotlinkCtrl *pHLC, const char *pSuffix)
     }
     else
     {
-        int len = strcspn(pRef, "/:");
-        char ch = *(pRef + len);
-        *(pRef + len) = 0;
+        pRefHostEnd = pRefHost;
+        while (pRefHostEnd < pRefEnd && *pRefHostEnd != '/'
+               && *pRefHostEnd != ':')
+            ++pRefHostEnd;
+        int len = pRefHostEnd - pRefHost;
         if (pHLC->onlySelf())
         {
             const char *pHost = getHeader(HttpHeader::H_HOST);
-            if (memcmp(pHost, pRef, getHeaderLen(HttpHeader::H_HOST)) != 0)
+            int hostLen = getHeaderLen(HttpHeader::H_HOST);
+            if (len != hostLen || strncasecmp(pHost, pRefHost, hostLen) != 0)
             {
                 LS_INFO(getLogSession(), "[HOTLINK] Reference from other "
-                        "website, access denied, referrer: [%s]", pRef);
+                        "website, access denied, referrer: [%.*s]",
+                        len, pRefHost);
                 ret = SC_403;
             }
         }
         else
         {
-            if (!pHLC->allowed(pRef, len))
+            if (!pHLC->allowed(pRefHost, len))
             {
                 LS_INFO(getLogSession(), "[HOTLINK] Disallowed referrer,"
-                        " access denied, referrer: [%s]", pRef);
+                        " access denied, referrer: [%.*s]", len, pRefHost);
                 ret = SC_403;
             }
         }
-        *(pRef + len) = ch;
     }
     if (ret)
     {
@@ -4401,6 +4486,12 @@ int HttpReq::getUGidChroot(uid_t *pUid, gid_t *pGid,
     default:
         *pUid = procConfig.getUid();
         *pGid = procConfig.getGid();
+    }
+    if (procConfig.isDedicatedWorkerUid(*pUid))
+    {
+        LS_INFO(getLogSession(), "CGI cannot run as the dedicated worker UID %u.",
+                (unsigned)*pUid);
+        return SC_403;
     }
     if (procConfig.getForceGid())
         *pGid = procConfig.getForceGid();
@@ -4830,12 +4921,20 @@ int HttpReq::checkScriptPermission()
 
 void HttpReq::eraseHeader(key_value_pair * pHeader)
 {
-    char *p = m_headerBuf.get_ptr(pHeader->keyOff);
+    char *pKey = m_headerBuf.get_ptr(pHeader->keyOff);
+    char *p = pKey;
     if (*(p - 1) == '\n')
     {
         --p;
         if (*(p - 1) == '\r')
             --p;
+    }
+    //Folding the field into the previous line would pad the request line
+    //with spaces, so the first field becomes an empty "xx:" field instead.
+    if (p <= m_headerBuf.get_ptr(m_reqLineOff + m_reqLineLen))
+    {
+        memset(pKey, 'x', pHeader->keyLen);
+        p = m_headerBuf.get_ptr(pHeader->valOff);
     }
     memset(p, ' ', m_headerBuf.get_ptr(pHeader->valOff)
                    + pHeader->valLen - p);

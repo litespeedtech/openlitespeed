@@ -45,7 +45,8 @@ int HotlinkCtrl::allowed(const char *pRef, int len) const
     StringList::const_iterator iter;
     for (iter = m_listHosts.begin(); iter != m_listHosts.end(); ++iter)
     {
-        if (strncasecmp(pRef, (*iter)->c_str(), (*iter)->len()) == 0)
+        if (len == (*iter)->len()
+            && strncasecmp(pRef, (*iter)->c_str(), (*iter)->len()) == 0)
             return 1;
     }
     if (m_pRegex)

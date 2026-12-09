@@ -125,7 +125,8 @@ function checkacme()
                 exit 1
             fi
         fi
-        REGISTER=$(./acme.sh --register-account --server $SERVER)
+        # ECDSA P-384, as NSA CNSA requires; the server issues certs with it too.
+        REGISTER=$(./acme.sh --register-account --server $SERVER --accountkeylength ec-384)
         echo "Register returned $?: $REGISTER"
         THUMBPRINT="$(echo $REGISTER|sed -n 's/.*ACCOUNT_THUMBPRINT='\''\(.*\)'\''/\1/p')"
         echo "Thumbprint: $THUMBPRINT"

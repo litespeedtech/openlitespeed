@@ -29,6 +29,7 @@ private:
     friend class TSingleton< ServerProcessConfig >;
 
     uid_t                  m_uid;
+    uid_t                  m_wrkUid;
     gid_t                  m_gid;
     uid_t                  m_uidMin;
     gid_t                  m_gidMin;
@@ -52,8 +53,19 @@ public:
 
     ~ServerProcessConfig();
 
-    void setUid(uid_t uid)                {   m_uid = uid;                }
+    void setUid(uid_t uid)                {   m_uid = m_wrkUid = uid;     }
     uid_t getUid() const                    {   return m_uid;               }
+
+    // UID of the HTTP worker processes. Same as getUid() unless workerUser
+    // is configured; external applications use getUid().
+    void setWrkUid(uid_t uid)             {   m_wrkUid = uid;             }
+    uid_t getWrkUid() const                 {   return m_wrkUid;            }
+
+    const char *configWorkerUser(const char *name, bool vault);
+    bool isDedicatedWorkerUid(uid_t uid) const
+    {   return m_wrkUid != m_uid && uid == m_wrkUid;   }
+
+    int handoffWorkerDir(int fd, bool appPidFiles) const;
 
     void setGid(gid_t gid)                {   m_gid = gid;                }
     gid_t getGid() const                    {   return m_gid;               }

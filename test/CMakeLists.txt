@@ -9,6 +9,11 @@ cmake_minimum_required(VERSION 3.0...3.23)
 
 enable_testing()
 
+add_executable(http_moovtest http/moovtest.cpp ../src/http/moov.cpp)
+add_test(NAME http_moovtest COMMAND http_moovtest)
+set_tests_properties(http_moovtest PROPERTIES
+    ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+
 find_program(OLS_NODE_EXECUTABLE NAMES node nodejs)
 if(UNIX AND OLS_NODE_EXECUTABLE)
     add_test(NAME node_runner_child_supervision
@@ -89,6 +94,7 @@ set(OLS_UNITTEST_LIGHT_SRCS
    util/accesscontroltest.cpp
    util/loopbuftest.cpp
    util/logfiletest.cpp
+   util/rootfileopstest.cpp
    util/pidfiletest.cpp
    util/stringmaptest.cpp
    util/partitioninfotest.cpp
@@ -138,6 +144,7 @@ set(OLS_UNITTEST_FULL_SRCS
    extensions/extworkerconfigtest.cpp
    extensions/extconntest.cpp
    extensions/proxyconntest.cpp
+   edio/evtcbquetest.cpp
     h2/h2connbasetest.cpp
     h2/h2connectiontest.cpp
     h2/unpackedheaderstest.cpp
@@ -147,6 +154,7 @@ set(OLS_UNITTEST_FULL_SRCS
    http/httprequestlinetest.cpp
    http/httprangetest.cpp
    http/denieddirtest.cpp
+   http/htaccessdefertest.cpp
    http/statusurlmaptest.cpp
    http/contexttreetest.cpp
    http/httpmimetest.cpp
@@ -160,6 +168,7 @@ set(OLS_UNITTEST_FULL_SRCS
    http/httplistenerstest.cpp
    http/ntwkiolinktest.cpp
    http/httpvhostlisttest.cpp
+   http/useacmetest.cpp
    http/htauthtest.cpp
    http/autoindextest.cpp
    http/httpreqtest.cpp
@@ -175,6 +184,9 @@ set(OLS_UNITTEST_FULL_SRCS
    lsiapi/moduleconf.cpp
    quic/quicenginetest.cpp
    security/parserregression.cpp
+   sslpp/sslclientverifytest.cpp
+   main/serverodctest.cpp
+   main/cachestoredirstest.cpp
 )
 
 link_directories(${PROJECT_SOURCE_DIR}/../third-party/lib/ /usr/local/lib /usr/lib64)
@@ -401,5 +413,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME extensions_cgidcopytest COMMAND extensions_cgidcopytest)
     set_tests_properties(extensions_cgidcopytest PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 30
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+endif()
+
+# Root-only filesystem ownership and namespace tests, independent of server state.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(main_workervaulttest
+        main/workervaulttest.cpp
+        ../src/http/serverprocessconfig.cpp
+        ../src/main/workervault.cpp)
+    target_link_libraries(main_workervaulttest util lsr
+        "-Wl,--wrap=readdir" "-Wl,--wrap=readlink")
+    add_test(NAME main_workervaulttest COMMAND main_workervaulttest)
+    set_tests_properties(main_workervaulttest PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60
         ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 endif()

@@ -171,6 +171,161 @@ static void policy(const char *name, int (*check)(char *), const char *path,
     free(copy);
 }
 
+static void write_list(const char *path, const char *text, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    must(fd >= 0, "create root exec list");
+    must(write(fd, text, strlen(text)) == (ssize_t)strlen(text),
+         "write root exec list");
+    must(close(fd) == 0 && chmod(path, mode) == 0, "close root exec list");
+}
+
+static int run_as_root(lscgid_t *cgi, char *exe, char **args)
+{
+    static char *argv[16];
+    int i = 0;
+
+    argv[i++] = exe;
+    while (args && *args && i < 15)
+        argv[i++] = *args++;
+    argv[i] = NULL;
+    cgi->m_pCGIDir = exe;
+    cgi->m_argv = argv;
+    return check_root_exec_path(cgi, 1);
+}
+
+static void root_exec_allow_cases(char *script, char *spare, char *untrusted)
+{
+    char shell[] = "/bin/sh", cat[] = "/bin/cat", head[] = "/usr/bin/head";
+    char relative[] = "cat", splitlogs[] = "/usr/local/cpanel/bin/splitlogs";
+    char *none[] = { NULL };
+    lscgid_t cgi = { .m_pCGIDir = shell };
+    char list[600], alias[620], text[4096];
+    snprintf(list, sizeof(list), "%s.list", spare);
+    snprintf(alias, sizeof(alias), "%s.alias", spare);
+
+    must(rootcheck_load_root_exec_list(list) == 0, "load missing list");
+    expect(run_as_root(&cgi, shell, none) == 403, "unlisted shell refused");
+    expect(run_as_root(&cgi, cat, none) == 403, "unlisted root binary refused");
+    expect(check_root_exec_path(&cgi, 0) == 0,
+           "namespace tool is not limited to the list");
+    cgi.m_data.m_uid = 12345;
+    expect(run_as_root(&cgi, cat, none) == 0, "non-root request unaffected");
+    cgi.m_data.m_uid = 0;
+    char *panel_args[] = { "--dir=/etc/apache2/logs/domlogs", "--main=h", NULL };
+    expect(run_as_root(&cgi, splitlogs, panel_args) == 404,
+           "built-in panel logger is listed with any arguments (absent here)");
+
+    static const char wrapper[] = "#!/bin/sh\nexit 0\n";
+    int fd = open(spare, O_WRONLY | O_CREAT | O_EXCL, 0700);
+    must(fd >= 0, "create root wrapper");
+    must(write(fd, wrapper, sizeof(wrapper) - 1) == sizeof(wrapper) - 1,
+         "write root wrapper");
+    must(close(fd) == 0, "close root wrapper");
+    must(symlink(shell, alias) == 0, "create shell alias");
+
+    snprintf(text, sizeof(text),
+             "# root commands\n\n"
+             "  %s \t\n"                                  /* any arguments */
+             "%s -n [0-9]+ /etc/[a-z]+\n"                  /* head, precise */
+             "%s -c [0-9]+ /etc/hosts|-q /etc/hostname\n"  /* alternation */
+             "%s\n%s\n%s\n"                     /* wrapper, script, untrusted */
+             "%s -c id\n"                       /* interpreter with pattern */
+             "/usr/bin/python3\n"                          /* interpreter */
+             "/usr/bin/find\n"                             /* runs commands */
+             "%s\n"                                        /* alias to shell */
+             "relative/path\n"
+             "/usr/bin/tee (unbalanced\n",
+             cat, head, head, spare, script, untrusted, shell, alias);
+    write_list(list, text, 0600);
+    expect(rootcheck_load_root_exec_list(list) == 0, "load list");
+
+    char *any_args[] = { "-n", "/etc/shadow", NULL };
+    expect(run_as_root(&cgi, cat, any_args) == 0,
+           "rule without a pattern allows any arguments");
+    char *head_ok[] = { "-n", "5", "/etc/hosts", NULL };
+    expect(run_as_root(&cgi, head, head_ok) == 0, "arguments match pattern");
+    char *head_alt[] = { "-q", "/etc/hostname", NULL };
+    expect(run_as_root(&cgi, head, head_alt) == 0, "second rule for same path");
+    char *head_extra[] = { "-n", "5", "/etc/hosts", "/etc/shadow", NULL };
+    expect(run_as_root(&cgi, head, head_extra) == 403,
+           "pattern must match the whole argument list");
+    char *head_dots[] = { "-n", "5", "/etc/../root/x", NULL };
+    expect(run_as_root(&cgi, head, head_dots) == 403, "pattern is precise");
+    char *head_prefix[] = { "x", "-c", "1", "/etc/hosts", NULL };
+    expect(run_as_root(&cgi, head, head_prefix) == 403,
+           "alternation stays anchored at the start");
+    char *head_suffix[] = { "-q", "/etc/hostname", "/etc/shadow", NULL };
+    expect(run_as_root(&cgi, head, head_suffix) == 403,
+           "alternation stays anchored at the end");
+    char *head_blank[] = { "-n", "5 /etc/hosts", NULL };
+    expect(run_as_root(&cgi, head, head_blank) == 403,
+           "argument with a blank does not match a pattern");
+    char *head_empty[] = { "-n", "", "5", "/etc/hosts", NULL };
+    expect(run_as_root(&cgi, head, head_empty) == 403,
+           "empty argument does not match a pattern");
+    expect(run_as_root(&cgi, head, none) == 403,
+           "no arguments does not match a non-empty pattern");
+
+    char *shell_args[] = { "-c", "id", NULL };
+    expect(run_as_root(&cgi, shell, shell_args) == 403,
+           "interpreter rule refused even with a pattern");
+    expect(run_as_root(&cgi, alias, none) == 403,
+           "link to an interpreter refused");
+    char py[] = "/usr/bin/python3";
+    expect(run_as_root(&cgi, py, none) == 403, "versioned interpreter refused");
+    char find[] = "/usr/bin/find", *find_exec[] = { "/", "-exec", "id", ";", NULL };
+    expect(run_as_root(&cgi, find, find_exec) == 403,
+           "program that runs other commands refused");
+    expect(run_as_root(&cgi, relative, none) == 403, "relative path refused");
+
+    expect(run_as_root(&cgi, spare, none) == 0, "listed root wrapper allowed");
+    must(chmod(spare, 0770) == 0, "chmod writable wrapper");
+    expect(run_as_root(&cgi, spare, none) == 403,
+           "group-writable wrapper refused");
+    must(chmod(spare, 0700) == 0 && chown(spare, 8, 12345) == 0,
+         "change wrapper owner");
+    expect(run_as_root(&cgi, spare, none) == 403,
+           "service-owned wrapper refused");
+    must(chown(spare, 0, 0) == 0, "restore wrapper owner");
+    expect(run_as_root(&cgi, script, none) == 403,
+           "listed non-executable refused");
+    must(chmod(script, 0750) == 0, "make script executable");
+    expect(run_as_root(&cgi, untrusted, none) == 403,
+           "listed path through user directory refused");
+    must(chmod(script, 0640) == 0, "restore script mode");
+
+    char retarget[640];
+    snprintf(retarget, sizeof(retarget), "%s.cat", spare);
+    must(symlink(cat, retarget) == 0, "create link to cat");
+    snprintf(text, sizeof(text), "%s\n", retarget);
+    write_list(list, text, 0600);
+    expect(rootcheck_load_root_exec_list(list) == 0 &&
+           run_as_root(&cgi, retarget, none) == 0, "listed link to cat allowed");
+    must(unlink(retarget) == 0 && symlink(shell, retarget) == 0,
+         "retarget link to shell");
+    expect(run_as_root(&cgi, retarget, none) == 403,
+           "link retargeted to an interpreter refused at run time");
+    must(unlink(retarget) == 0, "remove link");
+    snprintf(text, sizeof(text), "%s\n", cat);
+    write_list(list, text, 0600);
+
+    must(chmod(list, 0666) == 0, "chmod writable list");
+    expect(rootcheck_load_root_exec_list(list) == 403, "writable list refused");
+    expect(run_as_root(&cgi, cat, none) == 403, "refused list adds nothing");
+    must(chmod(list, 0644) == 0 && chown(list, 8, 12345) == 0,
+         "change list owner");
+    expect(rootcheck_load_root_exec_list(list) == 403,
+           "service-owned list refused");
+    must(chown(list, 0, 0) == 0, "restore list owner");
+    expect(rootcheck_load_root_exec_list(list) == 0 &&
+           run_as_root(&cgi, cat, none) == 0, "reload list");
+    must(unlink(list) == 0, "remove list");
+    expect(rootcheck_load_root_exec_list(list) == 0 &&
+           run_as_root(&cgi, cat, none) == 403, "removed list clears rules");
+    must(unlink(alias) == 0 && unlink(spare) == 0, "remove wrapper and alias");
+}
+
 static int fd_count(void)
 {
     int count = 0;
@@ -555,6 +710,7 @@ int main(void)
         policy("refuse root link inside user-owned directory",
                check_root_copy_source, via, 403);
         copy_failure_cases(via, "root link inside user-owned directory");
+        root_exec_allow_cases(file, missing, via);
         snprintf(via, sizeof(via), "%s/../site.conf", userdir);
         policy("refuse '..' through user-owned directory",
                check_root_copy_source, via, 403);

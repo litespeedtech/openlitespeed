@@ -43,6 +43,7 @@ private:
     AutoStr         m_sUser;
     AutoStr2        m_sChroot;
     int             m_iCrashGuard;
+    int             m_iWorkerVault;
     int             m_iEnableCoreDump;
     int             m_iDisableLogRotate;
     StringList      m_sSuspendedVhosts;
@@ -60,6 +61,7 @@ private:
         : m_sGroup("nobody")
         , m_sUser("nobody")
         , m_iCrashGuard(2)
+        , m_iWorkerVault(0)
         , m_iEnableCoreDump(0)
         , m_iDisableLogRotate(0)
         , m_iDisableWebAdmin(0)
@@ -69,6 +71,8 @@ private:
         , m_iExtAppXmlNodeSize(0)
     {}
 public:
+    int getWorkerVault() const { return m_iWorkerVault; }
+    void setWorkerVault(int enabled) { m_iWorkerVault = enabled; }
     int  getCrashGuard() const          {   return m_iCrashGuard;   }
     void setCrashGuard(int guard)       {   m_iCrashGuard = guard;  }
     void setServerName(const char *pServerName)  {   m_sServerName = pServerName;}

@@ -67,6 +67,8 @@ public:
                                 int iNumCoresToUse, cpu_set_t *_mask);
     static int setCpuAffinity(cpu_set_t *mask);
     static void setCpuAffinityAll();
+    // Closes every descriptor numbered lowFd or above.
+    static void closeFdsFrom(int lowFd);
 
 private:
     static int          s_nCpu;
