@@ -426,7 +426,12 @@ int main(int argc, char **argv)
             int outside = open(source.c_str(), O_RDONLY | O_DIRECTORY);
             int pathHandle = open((join(source, "/data")).c_str(), O_PATH);
             CHECK(stale >= 0 && outside >= 0 && pathHandle >= 0);
+            CHECK(chdir(target.c_str()) == 0);
             if (ns.enter()) { fprintf(stderr, "%s\n", ns.error()); _exit(1); }
+            char cwd[PATH_MAX];
+            CHECK(getcwd(cwd, sizeof(cwd)) && target == cwd);
+            CHECK(readFile("data") == "snapshot-one");
+            CHECK(readFile("secret").len() == 0);
             CHECK(fcntl(stale, F_GETFD) == -1 && errno == EBADF);
             CHECK(fcntl(outside, F_GETFD) == -1 && errno == EBADF);
             CHECK(fcntl(pathHandle, F_GETFD) == -1 && errno == EBADF);
@@ -446,6 +451,16 @@ int main(int argc, char **argv)
         CHECK(waitpid(child, &status, 0) == child);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         CHECK(readFile(join(target, "/secret")) == "host-secret");
+        pid_t keepCwd = fork();
+        CHECK(keepCwd >= 0);
+        if (!keepCwd)
+        {
+            if (chdir(source.c_str()) || ns.enter()) _exit(1);
+            char cwd[PATH_MAX];
+            _exit(getcwd(cwd, sizeof(cwd)) && source == cwd ? 0 : 1);
+        }
+        CHECK(waitpid(keepCwd, &status, 0) == keepCwd);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     removeTree(base);
     printf("worker vault: %u checks, %d failures%s\n", checks, failures,

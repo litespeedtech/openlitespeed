@@ -18,7 +18,7 @@
 #ifdef RUN_TEST
 
 #include <http/serverprocessconfig.h>
-#include <modules/cache/storedirs.h>
+#include <main/workerstoredirs.h>
 #include "unittest-cpp/UnitTest++.h"
 
 #include <dirent.h>
@@ -40,7 +40,7 @@ struct TempDir
     int  fd;
     TempDir()
     {
-        strcpy(path, "cachestoredirs.XXXXXX");
+        strcpy(path, "workerstoredirs.XXXXXX");
         fd = mkdtemp(path) ? open(path, O_RDONLY | O_DIRECTORY) : -1;
     }
     ~TempDir()
@@ -87,30 +87,30 @@ int countTrash(int dirFd)
 }
 
 
-TEST(CacheStoreDirs_staleEntries)
+TEST(WorkerStoreDirs_staleEntries)
 {
-    CHECK(!CacheStoreDirs::isStaleEntry("a", ""));
-    CHECK(!CacheStoreDirs::isStaleEntry("priv", ""));
-    CHECK(!CacheStoreDirs::isStaleEntry(".cacheman.shm", ""));
-    CHECK(CacheStoreDirs::isStaleEntry("w1001", ""));
-    CHECK(CacheStoreDirs::isStaleEntry(".cachetrash.1.0", ""));
+    CHECK(!WorkerStoreDirs::isStaleEntry("a", ""));
+    CHECK(!WorkerStoreDirs::isStaleEntry("priv", ""));
+    CHECK(!WorkerStoreDirs::isStaleEntry(".cacheman.shm", ""));
+    CHECK(WorkerStoreDirs::isStaleEntry("w1001", ""));
+    CHECK(WorkerStoreDirs::isStaleEntry(".cachetrash.1.0", ""));
 
-    CHECK(CacheStoreDirs::isStaleEntry("0", "w1001"));
-    CHECK(CacheStoreDirs::isStaleEntry("f", "w1001"));
-    CHECK(CacheStoreDirs::isStaleEntry("priv", "w1001"));
-    CHECK(CacheStoreDirs::isStaleEntry(".cacheman.lock", "w1001"));
-    CHECK(CacheStoreDirs::isStaleEntry("w1002", "w1001"));
-    CHECK(!CacheStoreDirs::isStaleEntry("w1001", "w1001"));
+    CHECK(WorkerStoreDirs::isStaleEntry("0", "w1001"));
+    CHECK(WorkerStoreDirs::isStaleEntry("f", "w1001"));
+    CHECK(WorkerStoreDirs::isStaleEntry("priv", "w1001"));
+    CHECK(WorkerStoreDirs::isStaleEntry(".cacheman.lock", "w1001"));
+    CHECK(WorkerStoreDirs::isStaleEntry("w1002", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("w1001", "w1001"));
 
-    CHECK(!CacheStoreDirs::isStaleEntry("g", "w1001"));
-    CHECK(!CacheStoreDirs::isStaleEntry("w", "w1001"));
-    CHECK(!CacheStoreDirs::isStaleEntry("w12x", "w1001"));
-    CHECK(!CacheStoreDirs::isStaleEntry("example.com", "w1001"));
-    CHECK(!CacheStoreDirs::isStaleEntry("ab", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("g", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("w", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("w12x", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("example.com", "w1001"));
+    CHECK(!WorkerStoreDirs::isStaleEntry("ab", "w1001"));
 }
 
 
-TEST(CacheStoreDirs_moveAndRemoveRootStore)
+TEST(WorkerStoreDirs_moveAndRemoveRootStore)
 {
     TempDir d;
     CHECK(d.fd != -1);
@@ -123,7 +123,7 @@ TEST(CacheStoreDirs_moveAndRemoveRootStore)
     makeDir(d.fd, "w1002");
     makeDir(d.fd, "vhost");
 
-    CHECK_EQUAL(0, CacheStoreDirs::moveStaleEntries(d.fd, "w1001"));
+    CHECK_EQUAL(0, WorkerStoreDirs::moveStaleEntries(d.fd, "w1001"));
     CHECK(!exists(d.fd, "a"));
     CHECK(!exists(d.fd, "priv"));
     CHECK(!exists(d.fd, ".cacheman.shm"));
@@ -132,14 +132,14 @@ TEST(CacheStoreDirs_moveAndRemoveRootStore)
     CHECK(exists(d.fd, "vhost"));
     CHECK_EQUAL(1, countTrash(d.fd));
 
-    CHECK_EQUAL(0, CacheStoreDirs::removeTrash(d.fd, -1));
+    CHECK_EQUAL(0, WorkerStoreDirs::removeTrash(d.fd, -1));
     CHECK_EQUAL(0, countTrash(d.fd));
     CHECK(exists(d.fd, "w1001"));
     CHECK(exists(d.fd, "vhost"));
 }
 
 
-TEST(CacheStoreDirs_lockedStoreStays)
+TEST(WorkerStoreDirs_lockedStoreStays)
 {
     TempDir d;
     CHECK(d.fd != -1);
@@ -151,20 +151,20 @@ TEST(CacheStoreDirs_lockedStoreStays)
     int root = open(d.path, O_RDONLY | O_DIRECTORY);
     CHECK(flock(root, LOCK_SH) == 0);
 
-    CHECK_EQUAL(2, CacheStoreDirs::moveStaleEntries(d.fd, "w1001"));
+    CHECK_EQUAL(2, WorkerStoreDirs::moveStaleEntries(d.fd, "w1001"));
     CHECK(exists(d.fd, "w1002"));
     CHECK(exists(d.fd, "a"));
 
     close(live);
     close(root);
-    CHECK_EQUAL(0, CacheStoreDirs::moveStaleEntries(d.fd, "w1001"));
+    CHECK_EQUAL(0, WorkerStoreDirs::moveStaleEntries(d.fd, "w1001"));
     CHECK(!exists(d.fd, "w1002"));
     CHECK(!exists(d.fd, "a"));
-    CacheStoreDirs::removeTrash(d.fd, -1);
+    WorkerStoreDirs::removeTrash(d.fd, -1);
 }
 
 
-TEST(CacheStoreDirs_removeDoesNotFollowLinks)
+TEST(WorkerStoreDirs_removeDoesNotFollowLinks)
 {
     TempDir d;
     TempDir outside;
@@ -177,15 +177,15 @@ TEST(CacheStoreDirs_removeDoesNotFollowLinks)
     CHECK(symlinkat(target, d.fd, "w1002/link") == 0);
     CHECK(symlinkat(target, d.fd, "w1003") == 0);
 
-    CHECK_EQUAL(0, CacheStoreDirs::moveStaleEntries(d.fd, ""));
-    CHECK_EQUAL(0, CacheStoreDirs::removeTrash(d.fd, -1));
+    CHECK_EQUAL(0, WorkerStoreDirs::moveStaleEntries(d.fd, ""));
+    CHECK_EQUAL(0, WorkerStoreDirs::removeTrash(d.fd, -1));
     CHECK(!exists(d.fd, "w1002"));
     CHECK(exists(d.fd, "w1003"));
     CHECK(exists(outside.fd, "keep"));
 }
 
 
-TEST(CacheStoreDirs_openStore)
+TEST(WorkerStoreDirs_openStore)
 {
     TempDir d;
     CHECK(d.fd != -1);
@@ -196,15 +196,18 @@ TEST(CacheStoreDirs_openStore)
     proc.setWrkUid(proc.getUid());
     snprintf(path, sizeof(path), "%s/", d.path);
     int fd = dup(d.fd);
-    CHECK_EQUAL(fd, CacheStoreDirs::openStore(fd, path, sizeof(path)));
+    CHECK_EQUAL(fd, WorkerStoreDirs::openStore(fd, path, sizeof(path), 0700));
     close(fd);
 
     proc.setWrkUid(proc.getUid() + 1);
     char name[16];
-    CacheStoreDirs::getStoreName(name, sizeof(name));
-    fd = CacheStoreDirs::openStore(dup(d.fd), path, sizeof(path));
+    WorkerStoreDirs::getStoreName(name, sizeof(name));
+    fd = WorkerStoreDirs::openStore(dup(d.fd), path, sizeof(path), 0700);
     CHECK(fd != -1);
     CHECK(exists(d.fd, name));
+    struct stat st;
+    CHECK(fstatat(d.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+          && (st.st_mode & 07777) == 0700);
     char expect[256];
     snprintf(expect, sizeof(expect), "%s/%s/", d.path, name);
     CHECK_EQUAL(expect, path);

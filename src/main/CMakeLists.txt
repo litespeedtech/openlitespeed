@@ -7,6 +7,7 @@ cmake_minimum_required(VERSION 3.0...3.23)
 SET(main_STAT_SRCS
    mainserverconfig.cpp
    workervault.cpp
+   workerstoredirs.cpp
    lshttpdmain.cpp
    serverinfo.cpp
    serverodc.cpp

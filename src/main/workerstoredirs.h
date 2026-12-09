@@ -15,28 +15,30 @@
 *    You should have received a copy of the GNU General Public License       *
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
-#ifndef CACHESTOREDIRS_H
-#define CACHESTOREDIRS_H
+#ifndef WORKERSTOREDIRS_H
+#define WORKERSTOREDIRS_H
 
 #include <stddef.h>
 
-// A configured cache storage directory holds the store itself when workers
-// run as the server user, or a w<uid> store directory when they run under a
+// A storage directory for data written by workers, such as a cache store or
+// the compressed static file cache, holds the store itself when workers run
+// as the server user, or a w<uid> store directory when they run under a
 // separate workerUser account. Stores left by a previous account are moved
 // into a trash directory and removed in the background.
-class CacheStoreDirs
+class WorkerStoreDirs
 {
-    CacheStoreDirs();
-    ~CacheStoreDirs();
+    WorkerStoreDirs();
+    ~WorkerStoreDirs();
 public:
     // Store directory name for the current worker account, "" when the
     // store is the storage directory itself.
     static void getStoreName(char *pBuf, size_t size);
 
     // Opens the store root in the storage directory dirFd, which it takes
-    // over, and appends the store directory, if any, to pPath. Returns the
-    // fd, or -1 with errno.
-    static int  openStore(int dirFd, char *pPath, size_t size);
+    // over, and appends the store directory, if any, to pPath, which must
+    // end with '/'. A store directory gets mode. Returns the fd, or -1 with
+    // errno.
+    static int  openStore(int dirFd, char *pPath, size_t size, int mode);
 
     // Marks a store in use for as long as a process of this server instance
     // keeps fd open. Stale stores are moved only under an exclusive lock.
@@ -47,9 +49,11 @@ public:
     static void noteStorageDir(int dirFd, const char *pPath);
 
     // Starts the background cleanup of the recorded storage directories.
-    // Called once in the main process after configuration. Returns the
-    // number of directories handed to the cleanup.
-    static int  startCleanup();
+    // Called once in the main process after configuration. The cleanup
+    // process copies pTitle into the process title buffer pProcTitle when
+    // both are given. Returns the number of directories handed to the
+    // cleanup.
+    static int  startCleanup(char *pProcTitle, const char *pTitle);
 
     static bool isStaleEntry(const char *pName, const char *pCurrent);
 
@@ -63,4 +67,4 @@ public:
     static int  removeTrash(int dirFd, int stopFd);
 };
 
-#endif // CACHESTOREDIRS_H
+#endif // WORKERSTOREDIRS_H

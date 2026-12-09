@@ -186,7 +186,7 @@ set(OLS_UNITTEST_FULL_SRCS
    security/parserregression.cpp
    sslpp/sslclientverifytest.cpp
    main/serverodctest.cpp
-   main/cachestoredirstest.cpp
+   main/workerstoredirstest.cpp
 )
 
 link_directories(${PROJECT_SOURCE_DIR}/../third-party/lib/ /usr/local/lib /usr/lib64)

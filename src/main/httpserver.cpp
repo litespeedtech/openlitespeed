@@ -95,6 +95,7 @@
 #include <main/plainconf.h>
 #include <main/serverinfo.h>
 #include <main/serverodc.h>
+#include <main/workerstoredirs.h>
 #include <main/zconfclient.h>
 #include <main/zconfmanager.h>
 
@@ -583,21 +584,70 @@ static int openConfiguredDir(const char *path, int createMode)
 }
 
 
+static int openWorkerCacheDir(const char *path, int createMode)
+{
+    int fd = openConfiguredDir(path, createMode);
+    if (fd == -1 || getuid() != 0)
+        return fd;
+    ServerProcessConfig &proc = ServerProcessConfig::getInstance();
+    if (fchown(fd, proc.getWrkUid(), proc.getGid()) == -1)
+    {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
+
 static int prepareWorkerCacheDir(const char *path, int createMode)
 {
     if (MainServerConfig::getInstance().getConfTestMode())
         return 0;
-    int fd = openConfiguredDir(path, createMode);
+    int fd = openWorkerCacheDir(path, createMode);
     if (fd == -1)
         return -1;
-    int ret = 0;
-    if (getuid() == 0)
-    {
-        ServerProcessConfig &proc = ServerProcessConfig::getInstance();
-        ret = fchown(fd, proc.getWrkUid(), proc.getGid());
-    }
     close(fd);
-    return ret;
+    return 0;
+}
+
+
+// Takes the store of the current worker account in the compressed static
+// file cache directory, opened as pOpenPath, and appends its directory, if
+// any, to pPath, the path workers use. Copies made by a previous worker
+// account are removed in the background.
+static void prepareCompressCacheStore(const char *pOpenPath, char *pPath,
+                                      size_t size)
+{
+    static int s_storeFd = -1;
+    if (MainServerConfig::getInstance().getConfTestMode())
+        return;
+    size_t len = strlen(pPath);
+    if (len == 0 || len + 2 > size)
+        return;
+    int fd = openWorkerCacheDir(pOpenPath, 0700);
+    if (fd != -1)
+    {
+        WorkerStoreDirs::noteStorageDir(fd, pOpenPath);
+        if (pPath[len - 1] != '/')
+            lstrncat(pPath, "/", size);
+        fd = WorkerStoreDirs::openStore(fd, pPath, size, 0700);
+    }
+    if (fd == -1)
+    {
+        pPath[len] = 0;
+        LS_ERROR("Cannot prepare the gzip cache directory %s: %s.",
+                 pOpenPath, strerror(errno));
+        return;
+    }
+    WorkerStoreDirs::lockStore(fd);
+    if (s_storeFd != -1)
+        close(s_storeFd);
+    s_storeFd = fd;
+    len = strlen(pPath);
+    while (len > 1 && pPath[len - 1] == '/')
+        pPath[--len] = 0;
 }
 
 
@@ -1981,9 +2031,12 @@ int HttpServerImpl::setupSwap()
         }
         mkdir(achDir, 0700);
     }
+    // Remove only leftover buffer files made from the template below. Other
+    // files here, such as ModSecurity's persistent collection database in
+    // the worker's working directory, must survive worker restarts.
     if ((strncmp(achDir, DEFAULT_SWAP_DIR,
                  strlen(DEFAULT_SWAP_DIR)) == 0) || (getuid() != 0))
-        removeMatchFile(achDir, "");
+        removeMatchFile(achDir, "s-");
     lstrncat(achDir, "s-XXXXXX", sizeof(achDir));
     VMemBuf::setTempFileTemplate(achDir);
     return 0;
@@ -3132,6 +3185,7 @@ int HttpServerImpl::configTuning(const XmlNode *pRoot)
 
     pValue = pNode->getChildValue("gzipCacheDir");
     char achBuf[MAX_PATH_LEN];
+    const char *pOpenPath = NULL;
 
     if (!pValue)
         pValue = HttpServer::getInstance().getSwapDir();
@@ -3151,19 +3205,26 @@ int HttpServerImpl::configTuning(const XmlNode *pRoot)
             }
             else
             {
+                pOpenPath = achBuf;
                 pValue = achBuf;
                 pValue += MainServerConfig::getInstance().getChrootlen();
             }
         }
     }
 
-    const size_t gzipCachePathReserve = 5 /* /x/x/ */ + 30 /* MD5 tail */ + 1;
+    const size_t gzipCachePathReserve = 12 /* w<uid>/ */ + 5 /* /x/x/ */
+                                        + 30 /* MD5 tail */ + 1;
     if (strlen(pValue) + gzipCachePathReserve > MAX_PATH_LEN)
     {
         LS_ERROR(&currentCtx, "path of gzip cache is too long, use default.");
         pValue = getSwapDir();
+        pOpenPath = NULL;
     }
-    StaticFileCacheData::setCompressCachePath(pValue);
+    char achGzipPath[MAX_PATH_LEN];
+    lstrncpy(achGzipPath, pValue, sizeof(achGzipPath));
+    prepareCompressCacheStore(pOpenPath ? pOpenPath : pValue, achGzipPath,
+                              sizeof(achGzipPath));
+    StaticFileCacheData::setCompressCachePath(achGzipPath);
 
 
     // shm
