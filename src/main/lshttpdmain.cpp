@@ -17,6 +17,7 @@
 *****************************************************************************/
 #include "lshttpdmain.h"
 #include "workervault.h"
+#include "workerstoredirs.h"
 
 #include <adns/adns.h>
 #include <edio/iouring.h>
@@ -132,7 +133,7 @@ static int prepareWorkerVault(WorkerVault &container, bool validateOnly)
 /***
  * Do not change the below format, it will be set correctly while packing the code
  */
-#define BUILDTIME  "built: Tue Dec  8 22:07:39 UTC 2026"
+#define BUILDTIME  "built: Wed Dec  9 20:34:00 UTC 2026"
 
 static const char s_pVersionFull[] = "LiteSpeed/" PACKAGE_VERSION
         " Open (" LS_MODULE_VERSION_INFO_ONELINE ") BUILD (" BUILDTIME ")";
@@ -1472,9 +1473,11 @@ static void adoptAppSockets(int dirFd, uid_t oldUid, uid_t uid, gid_t gid)
 }
 
 
-// Hands per-worker swap directories (s<N>) left by a previous worker owner
-// to the current one; each worker empties its own directory in setupSwap().
-static void handoffSwapDirs(int swapFd, uid_t uid, gid_t gid)
+// Hands swap entries left by a previous worker owner to the current one: the
+// per-worker directories (s<N>), which each worker empties in setupSwap(), and
+// single-link regular files kept across restarts in the workers' working
+// directory, such as ModSecurity's persistent collection database.
+static void handoffSwapEntries(int swapFd, uid_t uid, gid_t gid)
 {
     int scanFd = dup(swapFd);
     if (scanFd == -1)
@@ -1485,23 +1488,46 @@ static void handoffSwapDirs(int swapFd, uid_t uid, gid_t gid)
         close(scanFd);
         return;
     }
+    int files = 0;
     struct dirent *entry;
+    struct stat st;
     while ((entry = readdir(dir)) != NULL)
     {
         const char *p = entry->d_name;
-        if (*p != 's' || !p[1] || p[1 + strspn(p + 1, "0123456789")])
+        if (*p == 's' && p[1] && !p[1 + strspn(p + 1, "0123456789")])
+        {
+            int sub = openat(swapFd, p,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub == -1)
+                continue;
+            if (fstat(sub, &st) == 0 && (st.st_uid != uid || st.st_gid != gid)
+                && fchown(sub, uid, gid) == -1)
+                LS_WARN("Cannot set the owner of swap directory %s: %s.", p,
+                        strerror(errno));
+            close(sub);
             continue;
-        int sub = openat(swapFd, p,
-                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (sub == -1)
+        }
+        if (fstatat(swapFd, p, &st, AT_SYMLINK_NOFOLLOW) == -1
+            || !S_ISREG(st.st_mode) || st.st_uid == uid || st.st_uid == 0)
             continue;
-        struct stat st;
-        if (fstat(sub, &st) == 0 && (st.st_uid != uid || st.st_gid != gid)
-            && fchown(sub, uid, gid) == -1)
-            LS_WARN("Cannot set the owner of swap directory %s: %s.", p,
-                    strerror(errno));
-        close(sub);
+        int fd = openat(swapFd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+                        | O_NOCTTY | O_CLOEXEC);
+        if (fd == -1)
+            continue;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1
+            && st.st_uid != uid && st.st_uid != 0)
+        {
+            if (fchown(fd, uid, gid) == 0)
+                ++files;
+            else
+                LS_WARN("Cannot set the owner of swap file %s: %s.", p,
+                        strerror(errno));
+        }
+        close(fd);
     }
+    if (files > 0)
+        LS_NOTICE("Changed owner of %d files in the swap directory to the "
+                  "worker user.", files);
     closedir(dir);
 }
 
@@ -1520,7 +1546,7 @@ int LshttpdMain::changeOwner()
     if (fd == -1)
         return LS_FAIL;
     if (getuid() == 0)
-        handoffSwapDirs(fd, wrkUid, gid);
+        handoffSwapEntries(fd, wrkUid, gid);
     close(fd);
 
     int rootFd = open(MainServerConfig::getInstance().getServerRoot(),
@@ -1739,16 +1765,24 @@ int LshttpdMain::init(int argc, char *argv[])
 
 #if defined(__FreeBSD__)
     //setproctitle( "%s", "lshttpd" );
+    const char *pCleanupTitle = NULL;
 #else
     argv[1] = NULL;
 #ifdef IS_LSCPD
     strcpy(argv[0], "lscpd (lscpd - main)");
+    const char *pCleanupTitle = "lscpd (lscpd - cleanup)";
 #else
     strcpy(argv[0], "openlitespeed (lshttpd - main)");
+    const char *pCleanupTitle = "openlitespeed (lshttpd - cleanup)";
 #endif
 #endif
     //if ( !m_noCrashGuard && ( m_pBuilder->getCrashGuard() ))
     s_iCpuCount = PCUtil::getNumProcessors();
+
+    int staleDirs = WorkerStoreDirs::startCleanup(argv[0], pCleanupTitle);
+    if (staleDirs > 0)
+        LS_NOTICE("Removing data of previous worker accounts from %d "
+                  "storage directories in the background.", staleDirs);
 
     //Server init done
     if (GlobalServerSessionHooks->isEnabled(LSI_HKPT_MAIN_INITED))

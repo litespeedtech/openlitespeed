@@ -15,7 +15,7 @@
 *    You should have received a copy of the GNU General Public License       *
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
-#include "storedirs.h"
+#include "workerstoredirs.h"
 
 #include <http/serverprocessconfig.h>
 #include <lsr/ls_odc.h>
@@ -61,7 +61,7 @@ static int          s_iDirCap = 0;
 static bool         s_bStarted = false;
 
 
-void CacheStoreDirs::getStoreName(char *pBuf, size_t size)
+void WorkerStoreDirs::getStoreName(char *pBuf, size_t size)
 {
     ServerProcessConfig &proc = ServerProcessConfig::getInstance();
     if (proc.getWrkUid() == proc.getUid())
@@ -71,7 +71,8 @@ void CacheStoreDirs::getStoreName(char *pBuf, size_t size)
 }
 
 
-int CacheStoreDirs::openStore(int dirFd, char *pPath, size_t size)
+int WorkerStoreDirs::openStore(int dirFd, char *pPath, size_t size,
+                               int mode)
 {
     char achName[16];
     getStoreName(achName, sizeof(achName));
@@ -82,7 +83,7 @@ int CacheStoreDirs::openStore(int dirFd, char *pPath, size_t size)
     if (len + strlen(achName) + 2 > size)
         errno = ENAMETOOLONG;
     else
-        fd = GPath::openDirAt(dirFd, achName, 0770, LS_ODC_LINK_NEVER);
+        fd = GPath::openDirAt(dirFd, achName, mode & 0777, LS_ODC_LINK_NEVER);
     int err = errno;
     close(dirFd);
     errno = err;
@@ -91,7 +92,7 @@ int CacheStoreDirs::openStore(int dirFd, char *pPath, size_t size)
     ServerProcessConfig &proc = ServerProcessConfig::getInstance();
     if (getuid() == 0
         && (fchown(fd, proc.getWrkUid(), proc.getGid()) == -1
-            || fchmod(fd, S_ISGID | 0770) == -1))
+            || fchmod(fd, mode) == -1))
     {
         err = errno;
         close(fd);
@@ -103,7 +104,7 @@ int CacheStoreDirs::openStore(int dirFd, char *pPath, size_t size)
 }
 
 
-void CacheStoreDirs::lockStore(int fd)
+void WorkerStoreDirs::lockStore(int fd)
 {
     for (int i = 0; i < 100; ++i)
     {
@@ -139,7 +140,7 @@ static int entryKind(const char *pName)
 }
 
 
-bool CacheStoreDirs::isStaleEntry(const char *pName, const char *pCurrent)
+bool WorkerStoreDirs::isStaleEntry(const char *pName, const char *pCurrent)
 {
     switch (entryKind(pName))
     {
@@ -175,13 +176,13 @@ static bool hasStaleEntry(int dirFd, const char *pCurrent)
     bool found = false;
     struct dirent *pEnt;
     while (!found && (pEnt = readdir(dir)) != NULL)
-        found = CacheStoreDirs::isStaleEntry(pEnt->d_name, pCurrent);
+        found = WorkerStoreDirs::isStaleEntry(pEnt->d_name, pCurrent);
     closedir(dir);
     return found;
 }
 
 
-void CacheStoreDirs::noteStorageDir(int dirFd, const char *pPath)
+void WorkerStoreDirs::noteStorageDir(int dirFd, const char *pPath)
 {
     char achCurrent[16];
     struct stat st;
@@ -249,7 +250,7 @@ static int moveToTrash(int dirFd, const char *pName, int *pTrashFd)
 }
 
 
-int CacheStoreDirs::moveStaleEntries(int dirFd, const char *pCurrent)
+int WorkerStoreDirs::moveStaleEntries(int dirFd, const char *pCurrent)
 {
     DIR *dir = openScan(dirFd);
     if (!dir)
@@ -355,7 +356,7 @@ static int removeTree(int fd, dev_t dev, int depth, int stopFd, int *pCount)
 }
 
 
-int CacheStoreDirs::removeTrash(int dirFd, int stopFd)
+int WorkerStoreDirs::removeTrash(int dirFd, int stopFd)
 {
     DIR *dir = openScan(dirFd);
     if (!dir)
@@ -399,7 +400,7 @@ static void freeDirs()
 static void runCleanup(int stopFd)
 {
     char achCurrent[16];
-    CacheStoreDirs::getStoreName(achCurrent, sizeof(achCurrent));
+    WorkerStoreDirs::getStoreName(achCurrent, sizeof(achCurrent));
     int *pFds = (int *)malloc(s_iDirs * sizeof(int));
     if (!pFds)
         return;
@@ -422,10 +423,10 @@ static void runCleanup(int stopFd)
         {
             if (pFds[i] == -1)
                 continue;
-            int n = CacheStoreDirs::moveStaleEntries(pFds[i], achCurrent);
+            int n = WorkerStoreDirs::moveStaleEntries(pFds[i], achCurrent);
             if (n > 0)
                 busy += n;
-            if (CacheStoreDirs::removeTrash(pFds[i], stopFd) == -1)
+            if (WorkerStoreDirs::removeTrash(pFds[i], stopFd) == -1)
                 return;
         }
         if (!busy)
@@ -435,8 +436,11 @@ static void runCleanup(int stopFd)
 }
 
 
-static void cleanupProcess(int stopFd, int writeFd)
+static void cleanupProcess(int stopFd, int writeFd, char *pProcTitle,
+                           const char *pTitle)
 {
+    if (pProcTitle && pTitle)
+        strcpy(pProcTitle, pTitle);
     static const int s_sigs[] =
     {   SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGPIPE };
     for (const int *p = s_sigs; p < s_sigs + sizeof(s_sigs) / sizeof(int);
@@ -457,7 +461,7 @@ static void cleanupProcess(int stopFd, int writeFd)
 }
 
 
-int CacheStoreDirs::startCleanup()
+int WorkerStoreDirs::startCleanup(char *pProcTitle, const char *pTitle)
 {
     s_bStarted = true;
     int count = s_iDirs;
@@ -475,7 +479,7 @@ int CacheStoreDirs::startCleanup()
     if (pid == 0)
     {
         if (fork() == 0)
-            cleanupProcess(fds[0], fds[1]);
+            cleanupProcess(fds[0], fds[1], pProcTitle, pTitle);
         _exit(0);
     }
     close(fds[0]);

@@ -20,7 +20,7 @@
 #include "cacheentry.h"
 #include "cachehash.h"
 #include "dirhashcachestore.h"
-#include "storedirs.h"
+#include <main/workerstoredirs.h>
 
 #include <limits.h>
 #include <ls.h>
@@ -294,8 +294,8 @@ static void house_keeping_cb(const void *p)
 //over, and appends the store directory, if any, to path.
 static int openStoreRoot(int fd, char *path, size_t size)
 {
-    CacheStoreDirs::noteStorageDir(fd, path);
-    int storeFd = CacheStoreDirs::openStore(fd, path, size);
+    WorkerStoreDirs::noteStorageDir(fd, path);
+    int storeFd = WorkerStoreDirs::openStore(fd, path, size, S_ISGID | 0770);
     if (storeFd == -1)
         g_api->log(NULL, LSI_LOG_ERROR,
                    "[%s]cannot prepare the worker store in storage directory "
@@ -312,7 +312,7 @@ static DirHashCacheStore *newStore(const char *path, int fd)
     DirHashCacheStore *pStore = new DirHashCacheStore;
     pStore->setStorageRoot(path);
     pStore->setRootFd(fd);
-    CacheStoreDirs::lockStore(fd);
+    WorkerStoreDirs::lockStore(fd);
     if (pStore->initManager(fd, ServerProcessConfig::getInstance().getWrkUid())
         == LS_FAIL)
     {
@@ -3326,20 +3326,8 @@ int releaseIpCounter(void *data)
 }
 
 
-static int startStoreCleanup(lsi_param_t *rec)
-{
-    int count = CacheStoreDirs::startCleanup();
-    if (count > 0)
-        g_api->log(NULL, LSI_LOG_NOTICE,
-                   "[%s]removing unused stores from %d storage directories "
-                   "in the background.\n", ModuleNameStr, count);
-    return 0;
-}
-
-
 static lsi_serverhook_t serverHooks[] =
 {
-    {LSI_HKPT_MAIN_INITED,      startStoreCleanup,  LSI_HOOK_NORMAL, LSI_FLAG_ENABLED},
     {LSI_HKPT_HTTP_BEGIN,       sessionBegin,       LSI_HOOK_FIRST,  LSI_FLAG_ENABLED},
 #ifdef USE_RECV_REQ_HEADER_HOOK
     {LSI_HKPT_RCVD_REQ_HEADER,  checkAssignHandler, LSI_HOOK_EARLY,     LSI_FLAG_ENABLED},

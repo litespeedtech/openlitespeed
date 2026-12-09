@@ -988,6 +988,9 @@ int WorkerVault::probe()
 #if defined(__linux__)
 int WorkerVault::Impl::mountRoots()
 {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)))
+        cwd[0] = 0;
     // Refuse stale directory/executable handles into trees about to be hidden.
     // Close them before mounting, when /proc fd links still show host paths.
     if (chdir("/") == -1) return fail("change worker cwd", "/");
@@ -1056,6 +1059,12 @@ int WorkerVault::Impl::mountRoots()
                      MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) == -1)
             return fail("mount prepared subtree read-only", (*r)->path);
     }
+    // Return to the inherited working directory, looked up again in the
+    // worker view, so relative paths used by modules and libraries (such as
+    // ModSecurity's ./modsec-shared-collections) keep their location. A
+    // directory missing from that view leaves the worker at "/".
+    if (cwd[0] == '/' && chdir(cwd) == -1)
+        errno = 0;
     return 0;
 }
 #endif
