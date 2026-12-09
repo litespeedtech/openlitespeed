@@ -30,11 +30,15 @@
 #include <http/requestvars.h>
 #include <log4cxx/logger.h>
 #include <lsr/ls_fileio.h>
+#include <lsr/ls_odc.h>
+#include <util/gpath.h>
 #include <util/httputil.h>
 #include <util/ienv.h>
 
 #include <ctype.h>
 #include <stdio.h>
+#include <unistd.h>
+#include <string.h>
 
 SsiEngine::SsiEngine()
     : HttpHandler(HandlerType::HT_SSI)
@@ -261,7 +265,7 @@ int SsiEngine::processExec(HttpSession *pSession,
         return 0;
     }
     SubstItem *pItem = (SubstItem *)pComponent->getFirstAttr();
-    return processSubReq(pSession, pItem);
+    return processSubReq(pSession, pComponent, pItem);
 
 }
 
@@ -283,7 +287,7 @@ int SsiEngine::processFileAttr(HttpSession *pSession,
     RequestVars::appendSubst(pItem, pSession, p, len,
                              0, pRuntime->getRegexResult());
     {
-        if (achBuf[0] == 0)
+        if (achBuf[0] == 0 || GPath::hasDotDot(achBuf, p))
         {
             pSession->appendDynBody(pRuntime->getConfig()->getErrMsg()->c_str(),
                                     pRuntime->getConfig()->getErrMsg()->len());
@@ -322,7 +326,11 @@ int SsiEngine::processFileAttr(HttpSession *pSession,
     *p = 0;
     p = achBuf;
     struct stat st;
-    if (ls_fio_stat(achBuf, &st) == -1)
+    int fd = ls_odc_open_file(achBuf, strlen(achBuf), GPath::linkRule());
+    int ret = (fd == -1) ? -1 : fstat(fd, &st);
+    if (fd != -1)
+        close(fd);
+    if (ret == -1)
     {
         pSession->appendDynBody("[error: stat() failed!\n", 23);
         return 0;
@@ -393,7 +401,8 @@ int SsiEngine::toLocalAbsUrl(HttpSession *pSession, const char *pOrgUrl,
 }
 
 
-int SsiEngine::processSubReq(HttpSession *pSession, SubstItem *pItem)
+int SsiEngine::processSubReq(HttpSession *pSession, const SsiComponent *pComponent,
+                             SubstItem *pItem)
 {
     char achBuf[40960];
     char *p;
@@ -437,12 +446,16 @@ int SsiEngine::processSubReq(HttpSession *pSession, SubstItem *pItem)
             break;
         }
     case SSI_ATTR_EXEC_CGI:
+        if (pComponent->getType() != SsiComponent::SSI_Exec)
+            return 0;
         pQs = pSession->getReq()->getQueryString();
         iQsLen = pSession->getReq()->getQueryStringLen();
         pStack->requireCGI();
         break;
     case SSI_ATTR_EXEC_CMD:
         {
+            if (pComponent->getType() != SsiComponent::SSI_Exec)
+                return 0;
             pStack->requireCmd();
             int scriptLen = snprintf(achBuf, sizeof(achBuf), "%s",
                                      pStack->getScript()->getPath()->c_str());
@@ -461,14 +474,10 @@ int SsiEngine::processSubReq(HttpSession *pSession, SubstItem *pItem)
                                         pRuntime->getConfig()->getErrMsg()->len());
                 return 0;
             }
-            *p++ = '&';
-            *p++ = ' ';
-            *p++ = '-';
-            *p++ = 'c';
-            *p++ = ' ';
+            // "/script/path/\0command": cgid runs "command" with
+            // "/bin/sh -c" in the script directory.
+            *p++ = 0;
             len = (int)sizeof(achBuf) - (p - achBuf);
-            // make the command looks like "/script/path/& command"
-            // '&' tell cgid to execute it as shell command
             break;
         }
     }
@@ -484,7 +493,7 @@ int SsiEngine::processSubReq(HttpSession *pSession, SubstItem *pItem)
     else if (attr == SSI_ATTR_EXEC_CMD)
     {
 
-        if (pSession->execExtCmd(achBuf, p - achBuf) == 0)
+        if (pSession->execExtCmd(achBuf, p - achBuf, EXEC_EXT_CMD) == 0)
             return -2;
         else
             return 0;
@@ -573,7 +582,7 @@ int SsiEngine::processInclude(HttpSession *pSession,
         printError(pSession, NULL);
         return 0;
     }
-    return processSubReq(pSession, pItem);
+    return processSubReq(pSession, pComponent, pItem);
 }
 
 

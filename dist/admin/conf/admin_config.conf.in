@@ -1,4 +1,4 @@
-enableCoreDump      1
+enableCoreDump      0
 sessionTimeout      3600
 
 errorlog $SERVER_ROOT/admin/logs/error.log {

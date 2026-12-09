@@ -112,6 +112,7 @@ typedef struct
 //  UI24    Flags;          //None defined, set to 0
     UI32    Count;          //The number of STTSRECORD entries
     void   *Entries;        //stts_list_t * Entries;
+    UI32    SampleCount;    //Total samples across the entries
     uint32_t newFirstEntry;
     uint32_t newFirstCount;
     uint32_t newLastEntry;

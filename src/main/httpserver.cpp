@@ -86,6 +86,7 @@
 
 #include <log4cxx/appender.h>
 #include <log4cxx/logger.h>
+#include <lsr/ls_odc.h>
 #include <lsr/ls_strtool.h>
 #include <lsr/ls_time.h>
 
@@ -93,6 +94,7 @@
 #include <main/mainserverconfig.h>
 #include <main/plainconf.h>
 #include <main/serverinfo.h>
+#include <main/serverodc.h>
 #include <main/zconfclient.h>
 #include <main/zconfmanager.h>
 
@@ -277,7 +279,7 @@ private:
         ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
         if (Adns::getInstance().init() == -1)
             return LS_FAIL;
-        if (Adns::getInstance().initShm(procConfig.getUid(),
+        if (Adns::getInstance().initShm(procConfig.getWrkUid(),
                                         procConfig.getGid()) == -1)
             return LS_FAIL;
         MultiplexerFactory::getMultiplexer()->add(&Adns::getInstance(),
@@ -430,7 +432,9 @@ private:
 
     int denyAccessFiles(HttpVHost *pVHost, const char *pFile, int regex);
     int configMime(const XmlNode *pRoot);
-    void testAndFixDirs(const char *pSuffix, uid_t uid, gid_t gid, mode_t mod);
+    int  testAndFixDirs(int parentFd, const char *pName, uid_t uid, gid_t gid,
+                        mode_t mod);
+    void fixServerDirs(uid_t uid, uid_t wrkUid, gid_t gid);
     void fixConfDirsPermission();
 
     int configServerBasic2(const XmlNode *pRoot, const char *pSwapDir);
@@ -457,7 +461,6 @@ private:
     int initServer(XmlNode *pRoot, int reconfig);
     int initServer(XmlNode *pRoot, int &iReleaseXmlTree, int reconfig);
 
-    void chmodDirToAll(const char *path, struct stat &sb);
     void verifyStatDir(const char *path);
 
     void configZconfSvrConf(const XmlNode *pRoot);
@@ -558,6 +561,46 @@ static const char *safeDefaultStatDir()
 }
 
 
+// The server root is trusted like /tmp; it may itself sit behind a symlink.
+static int openConfiguredDir(const char *path, int createMode)
+{
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    size_t len = strlen(root);
+    while (len > 1 && root[len - 1] == '/')
+        --len;
+    if (len > 1 && strncmp(path, root, len) == 0 && path[len] == '/')
+    {
+        const char *rel = path + len;
+        while (*rel == '/')
+            ++rel;
+        if (*rel)
+        {
+            AutoStr2 base(root, len);
+            return GPath::openDir(base.c_str(), rel, createMode);
+        }
+    }
+    return GPath::openDir(path, createMode);
+}
+
+
+static int prepareWorkerCacheDir(const char *path, int createMode)
+{
+    if (MainServerConfig::getInstance().getConfTestMode())
+        return 0;
+    int fd = openConfiguredDir(path, createMode);
+    if (fd == -1)
+        return -1;
+    int ret = 0;
+    if (getuid() == 0)
+    {
+        ServerProcessConfig &proc = ServerProcessConfig::getInstance();
+        ret = fchown(fd, proc.getWrkUid(), proc.getGid());
+    }
+    close(fd);
+    return ret;
+}
+
+
 void HttpServerImpl::setSwapDir(const char *pDir)
 {
     if (pDir)
@@ -569,27 +612,8 @@ void HttpServerImpl::setSwapDir(const char *pDir)
             pDir = DEFAULT_SWAP_DIR;
         }
         m_sSwapDirectory = pDir;
-        char path[MAX_PATH_LEN];
-        if (strlen(pDir) >= sizeof(path))
-        {
-            LS_ERROR("Swap directory path is too long");
-            return;
-        }
-        lstrncpy(path, pDir, sizeof(path));
-        int len = strlen(path);
-        while (len > 1 && path[len - 1] == '/')
-            path[--len] = 0;
-        int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd != -1)
-        {
-            if (getuid() == 0
-                && fchown(fd, ServerProcessConfig::getInstance().getUid(),
-                          ServerProcessConfig::getInstance().getGid()) == -1)
-                LS_ERROR("Failed to change swap directory owner: %s", path);
-            close(fd);
-        }
-        else if (errno != ENOENT)
-            LS_ERROR("Invalid swap directory: %s", path);
+        if (prepareWorkerCacheDir(pDir, -1) == -1 && errno != ENOENT)
+            LS_ERROR("Cannot prepare swap directory %s: %s", pDir, strerror(errno));
     }
 }
 
@@ -1242,6 +1266,7 @@ void HttpServerImpl::beginConfig()
         m_orgVHosts.remove(pVHost);
         m_vhosts.add(pVHost);
     }
+    UseAcmeMap::getInstance().beginConfig();
     //ClientCache::getClientCache()->dirtyAll();
 }
 
@@ -1265,11 +1290,16 @@ void HttpServerImpl::endConfig(int error)
     m_oldListeners.saveInUseListnersTo(m_toBeReleasedListeners);
     m_orgVHosts.appendTo(m_toBeReleasedVHosts);
     m_listeners.endConfig();
-    // beginCerts() revokes and deletes every certificate no vhost claims, and a
-    // failed read leaves the ACME map holding only the vhosts it reached: run it
-    // on a failed configuration and every later domain's certificate goes.
-    if (!error)
-        AcmeCertMap::getInstance().beginCerts(true);
+    // ACME cleanup requires a complete configuration. Config-test mode
+    // skips listeners, so their certificate references are missing.
+    bool complete = !error && !MainServerConfig::getInstance().getConfTestMode();
+    UseAcmeMap &useAcme = UseAcmeMap::getInstance();
+    useAcme.endConfig(complete);
+    if (complete)
+    {
+        useAcme.findDeleted();
+        AcmeCertMap::getInstance().beginCerts();
+    }
     ServerAddrRegistry::getInstance().init(&m_listeners);
 }
 
@@ -1292,6 +1322,7 @@ void HttpServerImpl::onTimerSecond()
     HttpLog::onTimer();
     ClientCache::getInstance().onTimer();
     m_vhosts.onTimer();
+    ServerOdc::onTimer();
     if (m_lStartTime > 0)
         generateRTReport();
 
@@ -1652,6 +1683,7 @@ void HttpServerImpl::offsetChroot()
     ServerInfo::getServerInfo()->m_pChroot =
         ServerInfo::getServerInfo()->dupStr(pChroot->c_str(), pChroot->len());
     m_vhosts.offsetChroot(pChroot->c_str(), pChroot->len());
+    ConfigCtx::setInChroot(1);
 }
 
 //FIXME: why we have this
@@ -2880,6 +2912,29 @@ void HttpServerImpl::setMaxSSLConns(int32_t conns)
 }
 
 
+// Creates pName and pName/ocspcache in the ramdisk for the server user,
+// through fds opened without following links.
+static int prepareRamdiskDir(const char *pRamdisk, const char *pName)
+{
+    ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
+    int ramFd = open(pRamdisk, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (ramFd == -1)
+        return LS_FAIL;
+    int fd = GPath::openOwnedDir(ramFd, pName, procConf.getWrkUid(),
+                                 procConf.getGid(), 0750);
+    close(ramFd);
+    if (fd == -1)
+        return LS_FAIL;
+    int ocspFd = GPath::openOwnedDir(fd, "ocspcache", procConf.getWrkUid(),
+                                     procConf.getGid(), 0700);
+    close(fd);
+    if (ocspFd == -1)
+        return LS_FAIL;
+    close(ocspFd);
+    return 0;
+}
+
+
 int HttpServerImpl::configSysShmDirs(ConfigCtx *pConfigCtx, char *pConfDir)
 {
     const char *pAppSuffix = "ols";
@@ -2895,13 +2950,11 @@ int HttpServerImpl::configSysShmDirs(ConfigCtx *pConfigCtx, char *pConfDir)
     if (pRamdisk != NULL)
     {
         snprintf(achDir, MAX_PATH_LEN, "%s/%s/", pRamdisk, pAppSuffix);
-        chmod(achDir, 0750);
-        chown(achDir, ServerProcessConfig::getInstance().getUid(),
-                      ServerProcessConfig::getInstance().getGid());
+        int ret = 0;
+        if (!MainServerConfig::getInstance().getConfTestMode())
+            ret = prepareRamdiskDir(pRamdisk, pAppSuffix);
         pRamdisk = NULL;
-        if (GPath::createMissingPath(achDir, 0750,
-                 ServerProcessConfig::getInstance().getUid(),
-                 ServerProcessConfig::getInstance().getGid()) != 0)
+        if (ret != 0)
             LS_ERROR("Create default directory failed! '%s'", achDir);
         else if ((LsShm::checkDirSpace(achDir) != LSSHM_OK)
                  || (LsShm::addBaseDir(achDir) != LSSHM_OK))
@@ -3091,16 +3144,13 @@ int HttpServerImpl::configTuning(const XmlNode *pRoot)
         }
         else
         {
-            if (GPath::createMissingPath(achBuf, 0700) == -1)
+            if (prepareWorkerCacheDir(achBuf, 0700) == -1)
             {
                 LS_ERROR(&currentCtx, "Failed to create directory: %s .", achBuf);
                 pValue = getSwapDir();
             }
             else
             {
-                chown(achBuf,
-                      ServerProcessConfig::getInstance().getUid(),
-                      ServerProcessConfig::getInstance().getGid());
                 pValue = achBuf;
                 pValue += MainServerConfig::getInstance().getChrootlen();
             }
@@ -3255,8 +3305,16 @@ void HttpServerImpl::maybeDownloadQuicCloudTrustIp()
     const char *pRoot = MainServerConfig::getInstance().getServerRoot();
     lsnprintf(path, sizeof(path), "%stmp/download-quic-cloud-ips",
               pRoot);
-    if (stat(path, &st) == 0 && st.st_mtime > time(NULL) - 3600 * 24)
-        return;
+    if (lstat(path, &st) == 0)
+    {
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1)
+        {
+            LS_WARN("Removed invalid entry %s; downloading it again.", path);
+            unlink(path);
+        }
+        else if (st.st_mtime > time(NULL) - 3600 * 24)
+            return;
+    }
     downloadQuicCloudTrustIp();
 }
 
@@ -3569,41 +3627,54 @@ int HttpServerImpl::denyAccessFiles(HttpVHost *pVHost, const char *pFile,
 }
 
 
-void HttpServerImpl::testAndFixDirs(const char *pSuffix, uid_t uid, gid_t gid, mode_t mod)
+int HttpServerImpl::testAndFixDirs(int parentFd, const char *pName,
+                                   uid_t uid, gid_t gid, mode_t mod)
 {
-    char  achBuf[4096];
-    ls_snprintf(achBuf, 4096, "%s/%s/",
-                MainServerConfig::getInstance().getServerRoot(), pSuffix);
-
-    bool rootuser = (getuid() == 0);
-    struct stat sb;
-    int iStat = stat(achBuf, &sb);
-    if (iStat == -1)
+    if (parentFd == -1)
+        return -1;
+    if (getuid() != 0)
     {
-        if (GPath::createMissingPath(achBuf, (rootuser ? mod : 0777)) == 0)
-        {
-            iStat = stat(achBuf, &sb);
-            LS_NOTICE("[testAndFixDirs] \"%s\" not exist, created stat %d.",
-                       achBuf, iStat);
-        }
+        if (mkdirat(parentFd, pName, 0777) == 0)
+            LS_NOTICE("[testAndFixDirs] \"%s\" not exist, created.", pName);
+        return openat(parentFd, pName, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     }
 
-    if (iStat != -1 && rootuser)
-    {
-        if (sb.st_uid != uid || sb.st_gid != gid)
-        {
-            LS_NOTICE("[testAndFixDirs] \"%s\" exist and change own to %d:%d.",
-                    achBuf, uid, gid);
-            chown(achBuf, uid, gid);
-        }
+    int replaced;
+    int fd = GPath::openOwnedDir(parentFd, pName, uid, gid, mod, &replaced);
+    if (replaced)
+        LS_WARN("[testAndFixDirs] Removed non-directory entry \"%s\"; "
+                "recreated it as a directory.", pName);
+    if (fd == -1)
+        LS_ERROR("[testAndFixDirs] Cannot prepare directory \"%s\": %s.",
+                 pName, strerror(errno));
+    return fd;
+}
 
-        if ((sb.st_mode & 0777) != mod )
-        {
-            LS_NOTICE("[testAndFixDirs] \"%s\" exist and changed mod to %04o.",
-                    achBuf, mod);
-            chmod(achBuf, mod);
-        }
+
+static void closeDirFd(int fd)
+{
+    if (fd != -1)
+        close(fd);
+}
+
+
+void HttpServerImpl::fixServerDirs(uid_t uid, uid_t wrkUid, gid_t gid)
+{
+    int rootFd = open(MainServerConfig::getInstance().getServerRoot(),
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+    {
+        LS_ERROR("[testAndFixDirs] Cannot open server root: %s.",
+                 strerror(errno));
+        return;
     }
+    // The cache module keeps a workerUser store in a subdirectory.
+    closeDirFd(testAndFixDirs(rootFd, "cachedata", uid, gid, 0755));
+    closeDirFd(testAndFixDirs(rootFd, "autoupdate", wrkUid, gid, 0755));
+    int tmpFd = testAndFixDirs(rootFd, "tmp", wrkUid, gid, 0755);
+    closeDirFd(testAndFixDirs(tmpFd, "ocspcache", wrkUid, gid, 0700));
+    closeDirFd(tmpFd);
+    close(rootFd);
 }
 
 void HttpServerImpl::fixConfDirsPermission()
@@ -3995,91 +4066,84 @@ int HttpServerImpl::configVHosts(const XmlNode *pRoot)
 }
 
 
-void HttpServerImpl::chmodDirToAll(const char *path, struct stat &sb)
+// Opens the parent of path, creating it if missing. *ppName is set to the
+// last component, which is copied into achDir.
+static int openStatDirParent(const char *path, char *achDir, size_t size,
+                             const char **ppName, int mod)
 {
-    if (!(sb.st_mode & S_IROTH) || !(sb.st_mode & S_IXOTH))
-    {
-        sb.st_mode |= (S_IROTH | S_IXOTH);
-        if (chmod (path, sb.st_mode))
-        {
-            /**
-             * Unusual, this eror should never happen, just print to screen.
-             */
-            printf("Failed to chmod %s to S_IROTH | S_IXOTH.\n", path);
-        }
-    }
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        --len;
+    if (len >= size - 1)
+        return -1;
+    memcpy(achDir, path, len);
+    achDir[len] = 0;
+    char *p = strrchr(achDir, '/');
+    if (!p || !p[1])
+        return -1;
+    *ppName = p + 1;
+    char ch = p[1];
+    p[1] = 0;
+    int fd = open(achDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd == -1 && errno == ENOENT
+        && GPath::createMissingPath(achDir, mod) == 0)
+        fd = open(achDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    p[1] = ch;
+    return fd;
 }
+
 
 void HttpServerImpl::verifyStatDir(const char *path)
 {
-    int l;
-    if (path && (l = strlen(path)) > 0)
+    if (!path || !*path)
+        return;
+    if (MainServerConfig::getInstance().getConfTestMode())
     {
-        int error = 1;
-        bool rootuser = (getuid() == 0);
-        struct passwd *pw = getpwnam(MainServerConfig::getInstance().getUser());
-        struct stat sb;
-        if (stat(path, &sb) == -1)
-        {
-            AutoStr2 str = path;
-            if (path[l -1 ] != '/')
-                str.append("/", 1);
-
-            int mod = (rootuser ? 0755 : 0777);
-            if (GPath::createMissingPath((char *)str.c_str(), mod) == 0)
-            {
-                if (rootuser && pw)
-                    chown(str.c_str(), pw->pw_uid, pw->pw_gid);
-                error =0;
-            }
-        }
-        else
-        {
-            chmodDirToAll(path, sb);
-            if (pw && sb.st_uid != pw->pw_uid)
-            {
-                if (rootuser)
-                {
-                    chown(path, pw->pw_uid, pw->pw_gid);
-                    // Hand over only entries left by the previous owner;
-                    // root-owned files (e.g. lshttpd.pid when statDir is
-                    // DEFAULT_TMP_DIR) and planted hard links must keep
-                    // their ownership.
-                    DIR *dir = opendir(path);
-                    if (dir)
-                    {
-                        struct dirent *entry;
-                        struct stat st;
-                        while ((entry = readdir(dir)) != NULL)
-                        {
-                            if (strcmp(entry->d_name, ".") != 0
-                                && strcmp(entry->d_name, "..") != 0
-                                && fstatat(dirfd(dir), entry->d_name, &st,
-                                           AT_SYMLINK_NOFOLLOW) == 0
-                                && st.st_uid == sb.st_uid)
-                                fchownat(dirfd(dir), entry->d_name,
-                                         pw->pw_uid, pw->pw_gid,
-                                         AT_SYMLINK_NOFOLLOW);
-                        }
-                        closedir(dir);
-                    }
-                    error = 0;
-                }
-                else
-                {
-                    printf("ERROR: %s own by user/group other than '%s:%s'.\n",
-                           path,
-                           MainServerConfig::getInstance().getUser(),
-                           MainServerConfig::getInstance().getGroup());
-                }
-            }
-            else
-                error =0;
-        }
-
-        if (!error)
-            sStatDir = path;
+        sStatDir = path;
+        return;
     }
+    bool root = getuid() == 0;
+    int mod = (root ? 0755 : 0777);
+    char achDir[MAX_PATH_LEN];
+    const char *pName;
+    int parentFd = openStatDirParent(path, achDir, sizeof(achDir), &pName,
+                                     mod);
+    if (parentFd == -1)
+    {
+        LS_ERROR("Cannot open the parent directory of %s.", path);
+        return;
+    }
+    int replaced;
+    int fd = GPath::openDirAt(parentFd, pName, mod, LS_ODC_LINK_OWNER, NULL,
+                              &replaced);
+    close(parentFd);
+    if (replaced)
+        LS_WARN("Removed non-directory entry %s; recreated it as a "
+                "directory.", path);
+    if (fd == -1)
+    {
+        LS_ERROR("Cannot open statistics directory %s: %s", path, strerror(errno));
+        return;
+    }
+    struct stat st;
+    ServerProcessConfig &proc = ServerProcessConfig::getInstance();
+    int ret = fstat(fd, &st);
+    if (!ret && root)
+    {
+        struct stat tmp;
+        bool pidFiles = stat(DEFAULT_TMP_DIR, &tmp) == 0
+            && st.st_dev == tmp.st_dev && st.st_ino == tmp.st_ino;
+        ret = proc.handoffWorkerDir(fd, pidFiles);
+    }
+    if (!ret && !root && st.st_uid != getuid())
+        ret = access(path, W_OK | X_OK);
+    if (!ret && (root || st.st_uid == getuid()) && (st.st_mode & 0005) != 0005)
+        ret = fchmod(fd, (st.st_mode & 07777) | 0005);
+    if (ret == 0)
+        sStatDir = path;
+    else
+        LS_ERROR("Cannot prepare statistics directory %s: %s", path, strerror(errno));
+    close(fd);
 }
 
 
@@ -4099,6 +4163,36 @@ static int fixSymLinkLog(const char *pPath)
 }
 
 
+static void recreateLinkedLog(const char *pPath)
+{
+    if (fixSymLinkLog(pPath))
+    {
+        int fd = GPath::safeCreateFile(pPath, 0640);
+        if (fd != -1)
+            close(fd);
+    }
+}
+
+
+// Sets the owner of a regular, single-link log file through an fd opened
+// without following a link at the name.
+static void chownLogFile(const char *pPath, uid_t uid, gid_t gid)
+{
+    if (!pPath)
+        return;
+    int fd = open(pPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return;
+    struct stat st;
+    if (GPath::isSingleLinkRegular(fd, &st)
+        && (st.st_uid != uid || st.st_gid != gid)
+        && fchown(fd, uid, gid) == -1)
+        LS_WARN("Cannot set the owner of log file %s: %s.", pPath,
+                strerror(errno));
+    close(fd);
+}
+
+
 int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
 {
     struct passwd *pw;
@@ -4106,6 +4200,18 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
     ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
 
     ConfigCtx currentCtx("server", "basics");
+
+    // This process-wide filesystem view is selected only at process startup.
+    if (!reconfig)
+    {
+        const char *value = pRoot->getChildValue("workerVault");
+        if (value && strcmp(value, "0") && strcmp(value, "1"))
+        {
+            LS_ERROR("workerVault must be 0 or 1");
+            return LS_FAIL;
+        }
+        MainServerConfigObj.setWorkerVault(value && *value == '1');
+    }
 
     while (1)
     {
@@ -4181,33 +4287,38 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
             procConf.setUid(pw->pw_uid);
             m_pri_gid = pw->pw_gid;
 
-            if (fixSymLinkLog(HttpLog::getErrorLogFileName()))
-                GPath::safeCreateFile(HttpLog::getErrorLogFileName(), 0640);
-            chown(HttpLog::getErrorLogFileName(),
-                procConf.getUid(), procConf.getGid());
-
-            if (getuid() == 0)
+            const char *pWorkerUser = pRoot->getChildValue("workerUser");
+            const char *error = procConf.configWorkerUser(pWorkerUser,
+                                                         MainServerConfigObj.getWorkerVault());
+            if (error)
             {
-                /**
-                   * Fix /cgid/ DIR permission because user can change
-                   * user/group setting and will cause permission error.
-                   */
-                AutoStr2 sDir = MainServerConfig::getInstance().getServerRoot();
-                sDir.append("cgid/", 5);
+                LS_ERROR("workerUser '%s': %s", pWorkerUser ? pWorkerUser : "", error);
+                if (MainServerConfigObj.getConfTestMode())
+                    fprintf(stderr, "%s\n", error);
+                break;
+            }
+            if (pWorkerUser && *pWorkerUser)
+                LS_NOTICE(ConfigCtx::getCurConfigCtx(), "Workers run as '%s' "
+                          "(uid %d); external applications default to '%s'.",
+                          pWorkerUser, (int)procConf.getWrkUid(), pUser);
 
-                /**
-                   * Some user may not have such DIR, Mkdir first
-                   */
-                struct stat sb;
-                if (stat(sDir.c_str(), &sb) == -1)
-                    mkdir(sDir.c_str(), 0710);
-                chown(sDir.c_str(), procConf.getUid(), procConf.getGid());
+            if (!MainServerConfigObj.getConfTestMode())
+            {
+                recreateLinkedLog(HttpLog::getErrorLogFileName());
+                chownLogFile(HttpLog::getErrorLogFileName(),
+                             procConf.getWrkUid(), procConf.getGid());
+            }
 
-                AutoStr2 sAutoUpd = MainServerConfig::getInstance().getServerRoot();
-                sAutoUpd.append("autoupdate/", 11);
-                if (stat(sAutoUpd.c_str(), &sb) == -1)
-                    mkdir(sAutoUpd.c_str(), 0755);
-                chown(sAutoUpd.c_str(), procConf.getUid(), procConf.getGid());
+            if (getuid() == 0 && !MainServerConfigObj.getConfTestMode())
+            {
+                // Root creates the CGI daemon socket in cgid/; the server
+                // group only needs to reach it. Set again at each start, as
+                // the configured group may change.
+                int rootFd = open(MainServerConfigObj.getServerRoot(),
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                closeDirFd(testAndFixDirs(rootFd, "cgid", 0,
+                                          procConf.getGid(), 0710));
+                closeDirFd(rootFd);
             }
         }
 
@@ -4337,7 +4448,8 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
         }
         else
             LS_DBG("Json reports NOT activated");
-        if (strcmp(pValue, DEFAULT_TMP_DIR) != 0)
+        if (!MainServerConfigObj.getConfTestMode()
+            && strcmp(sStatDir, DEFAULT_TMP_DIR) != 0)
         {
             createRtRptLink(HttpServerConfig::getInstance().getChildren(),
                             ".rtreport", ".status");
@@ -4346,26 +4458,28 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
                                 ".rtreport.json", ".status.json");
         }
 
-        testAndFixDirs("cachedata", procConf.getUid(), procConf.getGid(), 0755);
-        testAndFixDirs("autoupdate", procConf.getUid(), procConf.getGid(), 0755);
-        testAndFixDirs("tmp", procConf.getUid(), procConf.getGid(), 0755);
-        testAndFixDirs("tmp/ocspcache", procConf.getUid(), procConf.getGid(), 0700);
-        fixConfDirsPermission();
+        // A configuration test leaves the file system unchanged.
+        if (!MainServerConfigObj.getConfTestMode())
+        {
+            fixServerDirs(procConf.getUid(), procConf.getWrkUid(),
+                          procConf.getGid());
+            fixConfDirsPermission();
 
-        char syscmd[1024] = {0};
+            char syscmd[1024] = {0};
 #if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
-        snprintf(syscmd, 1024, "usermod -a -G %s lsadm", MainServerConfigObj.getGroup());
+            snprintf(syscmd, 1024, "usermod -a -G %s lsadm", MainServerConfigObj.getGroup());
 #endif
 
 #if defined(__FreeBSD__ ) || defined(__NetBSD__) || defined(__OpenBSD__)
-        snprintf(syscmd, 1024, "pw usermod lsadm -G %s", MainServerConfigObj.getGroup());
+            snprintf(syscmd, 1024, "pw usermod lsadm -G %s", MainServerConfigObj.getGroup());
 #endif
 
 #if defined(macintosh) || defined(__APPLE__) || defined(__APPLE_CC__)
-        snprintf(syscmd, 1024, "dseditgroup -o edit -a lsadm -t user %s", MainServerConfigObj.getGroup());
+            snprintf(syscmd, 1024, "dseditgroup -o edit -a lsadm -t user %s", MainServerConfigObj.getGroup());
 #endif
-        if (*syscmd)
-            ::system(syscmd);
+            if (*syscmd)
+                ::system(syscmd);
+        }
 
         return 0;
     }
@@ -4696,6 +4810,7 @@ int HttpServerImpl::configLsrecaptchaContexts()
                       "set x-frame-options SAMEORIGIN\n"  ;
     pStaticContext->setHeaderOps(ConfigCtx::getCurConfigCtx()->getLogId(),
                                  headers, sizeof(headers) - 1);
+    pStaticContext->setIncludesNoExec(1);
 
     HttpContext *pVerifierCtx = pGlobalVHost->addContext(Recaptcha::getDynUrl()->c_str(),
             HandlerType::HT_LSAPI, NULL, "lsrecaptcha", 1);
@@ -4901,8 +5016,12 @@ int HttpServerImpl::initQuic(const XmlNode *pNode)
     settings.es_ping_period = 21;
 
     settings.es_support_push = GET_VAL(pNode, "quicPush", 0, 1, 1);
+    int cc_value = GET_VAL(pNode, "quicCongestionCtrl", LSQUIC_CC_FIRST,
+                           LSQUIC_CC_LAST, LSQUIC_DF_CC_ALGO);
+    if (cc_value == 3)
+        cc_value = LSQUIC_DF_CC_ALGO;
 
-    settings.es_cc_algo = GET_VAL(pNode, "quicCongestionCtrl", 0, 3, LSQUIC_DF_CC_ALGO);
+    settings.es_cc_algo = (enum lsquic_cc)cc_value;
 
     settings.es_qpack_experiment = GET_VAL(pNode, "quicQPACKExperiment", 0,
         LONG_MAX /* No limit for future compatibility */, LSQUIC_DF_QPACK_EXPERIMENT);
@@ -5009,21 +5128,15 @@ int HttpServerImpl::configServer(int reconfig, XmlNode *pRoot)
     if (ret)
         return ret;
 
-
-    if (!MainServerConfig::getInstance().getDisableWebAdmin())
-    {
-        ret = loadAdminConfig(pRoot);
-        if (ret)
-            return ret;
-    }
-    else
-    {
-        //When webAdmin disabled, set to enableCoreDump to 1.
-        MainServerConfig::getInstance().setEnableCoreDump(1);
-    }
+    ret = loadAdminConfig(pRoot);
+    if (ret)
+        return ret;
 
     configTuning(pRoot);
 
+    // mod_acme must get the account key's thumbprint; a config test only reads.
+    UseAcme::syncThumbprint(pRoot,
+                            !MainServerConfig::getInstance().getConfTestMode());
     //Must load modules before parse and set scriptHandlers
     configModules(pRoot);
 
@@ -5118,11 +5231,13 @@ int HttpServerImpl::configServer(int reconfig, XmlNode *pRoot)
 
     HttpServer::getInstance().initAccessLog(pRoot, 1);
     ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
-    if (HttpLog::getAccessLogFileName()
-        && fixSymLinkLog(HttpLog::getAccessLogFileName()))
-        GPath::safeCreateFile(HttpLog::getAccessLogFileName(), 0640);
-    chown(HttpLog::getAccessLogFileName(),
-          procConf.getUid(), procConf.getGid());
+    if (!MainServerConfig::getInstance().getConfTestMode())
+    {
+        if (HttpLog::getAccessLogFileName())
+            recreateLinkedLog(HttpLog::getAccessLogFileName());
+        chownLogFile(HttpLog::getAccessLogFileName(),
+                     procConf.getWrkUid(), procConf.getGid());
+    }
 
     configVHosts(pRoot);
     configZconfSvrConf(pRoot);
@@ -5151,9 +5266,9 @@ int HttpServerImpl::changeUserChroot()
     LS_DBG_L(ConfigCtx::getCurConfigCtx(),
              "try to give up super user privilege!");
     char achBuf[256];
+    ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
 
-    if (Daemonize::changeUserChroot(pUser,
-                                    ServerProcessConfig::getInstance().getUid(),
+    if (Daemonize::changeUserChroot(pUser, procConf.getWrkUid(),
                                     pChroot, achBuf, 256))
     {
         LS_ERROR(ConfigCtx::getCurConfigCtx(), "%s", achBuf);
@@ -5161,8 +5276,13 @@ int HttpServerImpl::changeUserChroot()
     }
     else
     {
-        LS_NOTICE(ConfigCtx::getCurConfigCtx(),
-                  "Successfully change current user to %s", pUser);
+        if (procConf.getWrkUid() != procConf.getUid())
+            LS_NOTICE(ConfigCtx::getCurConfigCtx(),
+                      "Successfully change current user to workerUser "
+                      "(uid %d)", (int)procConf.getWrkUid());
+        else
+            LS_NOTICE(ConfigCtx::getCurConfigCtx(),
+                      "Successfully change current user to %s", pUser);
 #if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
         enableCoreDump();
 #endif
@@ -5379,10 +5499,10 @@ int HttpServerImpl::initLscpd()
 
     if (getuid() == 0)
     {
-        chown(HttpLog::getErrorLogFileName(),
-              procConfig.getUid(), procConfig.getGid());
-        chown(HttpLog::getAccessLogFileName(),
-              procConfig.getUid(), procConfig.getGid());
+        chownLogFile(HttpLog::getErrorLogFileName(),
+                     procConfig.getWrkUid(), procConfig.getGid());
+        chownLogFile(HttpLog::getAccessLogFileName(),
+                     procConfig.getWrkUid(), procConfig.getGid());
     }
 
     mainServerConfig.setAdminEmails("root@localhost");

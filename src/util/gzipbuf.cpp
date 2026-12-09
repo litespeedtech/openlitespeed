@@ -54,10 +54,11 @@ int GzipBuf::release()
 int GzipBuf::init(int type, int level)
 {
     int ret;
-    if (type == COMPRESSOR_DECOMPRESS)
-        m_iType = COMPRESSOR_DECOMPRESS;
-    else
-        m_iType = COMPRESSOR_COMPRESS;
+    if (type != COMPRESSOR_DECOMPRESS)
+        type = COMPRESSOR_COMPRESS;
+    if (m_zstr.state && type != m_iType)
+        release();
+    m_iType = type;
     if (m_iType == COMPRESSOR_COMPRESS)
     {
         if (!m_zstr.state)
@@ -121,8 +122,9 @@ int GzipBuf::process(int finish)
         if (!m_zstr.avail_out)
         {
             m_zstr.next_out = (unsigned char *)m_pCompressCache->getWriteBuffer(size);
+            if (!m_zstr.next_out)
+                return LS_FAIL;
             m_zstr.avail_out = size;
-            assert(m_zstr.avail_out);
         }
         if (m_iType == COMPRESSOR_COMPRESS)
             ret = ::deflate(&m_zstr, finish);

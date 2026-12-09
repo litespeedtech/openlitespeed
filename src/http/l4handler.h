@@ -54,7 +54,7 @@ private:
     LoopBuf        *m_buf;
 
 
-    void buildWsReq(HttpReq &req, const char *pIP, int iIpLen,
+    int  buildWsReq(HttpReq &req, const char *pIP, int iIpLen,
                     const char *url, int url_len);
     void recycle();
     int onTimerEx()         {   return 0;   }

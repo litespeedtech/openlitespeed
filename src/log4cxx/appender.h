@@ -27,6 +27,7 @@
 
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 BEGIN_LOG4CXX_NS
@@ -46,6 +47,9 @@ private:
     char     m_iCompress;
     char     m_iFlag;
     int      m_iKeepDays;
+    uint32_t m_iSecFlags;
+
+    static uint32_t s_iDefaultSecFlags;
 
 protected:
     explicit Appender(const char *pName)
@@ -57,6 +61,7 @@ protected:
         , m_iCompress(0)
         , m_iFlag(0)
         , m_iKeepDays(0)
+        , m_iSecFlags(SEC_DEFAULT)
     {}
 
 public:
@@ -66,6 +71,12 @@ public:
         FLAG_PIPE = (1 << 0),
         FLAG_NOCLOSE = (1 << 2),
         FLAG_NOROTATE = (1 << 3),
+        FLAG_DIR_REPORTED = (1 << 4),
+    };
+
+    enum
+    {
+        SEC_DEFAULT = 0xffffffffu
     };
 
     virtual ~Appender() {};
@@ -112,6 +123,26 @@ public:
     int getFlag(enum flag f) const  {   return m_iFlag & f;     }
 
     virtual void setAsync(int v)    {}
+
+    // How links on the path to a log file's directory are handled, as
+    // ls_odc LS_ODC_SEC_* flags. An appender without its own flags uses the
+    // default, which is LS_ODC_LINK_ALWAYS unless changed.
+    static void setDefaultSecFlags(uint32_t flags)
+    {   s_iDefaultSecFlags = flags;     }
+    static uint32_t getDefaultSecFlags()
+    {   return s_iDefaultSecFlags;      }
+    void setSecFlags(uint32_t flags)    {   m_iSecFlags = flags;    }
+    uint32_t getSecFlags() const
+    {
+        return (m_iSecFlags == (uint32_t)SEC_DEFAULT) ? s_iDefaultSecFlags
+               : m_iSecFlags;
+    }
+
+    // Opens the directory that holds the log file. Returns a caller-owned
+    // fd, or -1 with errno.
+    int openDir() const {   return openDir(getName(), getSecFlags());   }
+    static int openDir(const char *pPath, uint32_t sec);
+    static const char *fileName(const char *pPath);
 
 
     LS_NO_COPY_ASSIGN(Appender);

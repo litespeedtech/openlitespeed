@@ -1,3 +1,11 @@
+# Worker filesystem skeleton (Linux root startup, crash guard, no server chroot).
+# Policy: conf/worker_vault.conf; changes require a full restart.
+# After copied-file updates, touch conf/worker_vault.conf.stamp before restarting.
+workerVault         0
+# Workers run as workerUser, a dedicated account the installer creates.
+# Applications keep running as "user" or their configured application account.
+workerUser          lswrkr
+
 #
 # PLAIN TEXT CONFIGURATION FILE
 #

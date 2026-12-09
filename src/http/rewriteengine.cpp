@@ -32,7 +32,9 @@
 #include <http/rewriterulelist.h>
 #include <log4cxx/logger.h>
 #include <lsr/ls_fileio.h>
+#include <lsr/ls_odc.h>
 #include <util/accessdef.h>
+#include <util/gpath.h>
 #include <util/httputil.h>
 #include <util/stringtool.h>
 
@@ -41,8 +43,10 @@
 #include <extensions/proxy/proxyconfig.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -95,11 +99,45 @@ RewriteEngine::~RewriteEngine()
 {
 }
 
+#define REWRITE_FILE_MAX_DEPTH  8
+#define REWRITE_FILE_MAX_SIZE   (4 * 1024 * 1024)
+
+//True if pPath lies inside pDir by its text, with no ".." component.
+static int isInsideDir(const char *pPath, const char *pDir)
+{
+    if (!pDir || *pDir != '/')
+        return 0;
+    size_t len = strlen(pDir);
+    while (len > 1 && pDir[len - 1] == '/')
+        --len;
+    if (strncmp(pPath, pDir, len) != 0 || (len > 1 && pPath[len] != '/'))
+        return 0;
+    return !GPath::hasDotDot(pPath, pPath + strlen(pPath));
+}
+
+
+//True if pPath lies in the virtual host's own area: its root or its
+//document root.
+static int isInVhArea(const char *pPath)
+{
+    return isInsideDir(pPath, ConfigCtx::getVhRoot())
+           || isInsideDir(pPath, ConfigCtx::getDocRoot());
+}
+
+
 int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
                                    const RewriteMapList *pMaps,
-                                   HttpContext *pContext)
+                                   HttpContext *pContext, int depth,
+                                   int inVhRoot)
 {
     char pathBuf[4096] = {0};
+
+    if (depth >= REWRITE_FILE_MAX_DEPTH)
+    {
+        LS_ERROR("Rewrite file [%s] is nested more than %d levels deep.",
+                 path, REWRITE_FILE_MAX_DEPTH);
+        return LS_FAIL;
+    }
 
     /*
      * If path not start with $ and /, will add $DOC_ROOT to it
@@ -114,11 +152,20 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
         ConfigCtx::getCurConfigCtx()->getAbsoluteFile(pathBuf, sPath.c_str());
         path = pathBuf;
     }
+    else if (ConfigCtx::isInChroot())
+        path = (char *)ConfigCtx::skipChroot(path);
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (inVhRoot && !isInVhArea(path))
+    {
+        LS_ERROR("Rewrite file [%s] must be inside the virtual host root or "
+                 "document root.", path);
+        return LS_FAIL;
+    }
+
+    int fd = ls_odc_open_file(path, strlen(path), GPath::linkRule());
     if (fd == -1)
     {
-        LS_INFO("Rewrite file [%s] can not open.", path);
+        LS_INFO("Rewrite file [%s] can not open: %s.", path, strerror(errno));
         return LS_FAIL;
     }
 
@@ -129,32 +176,34 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
         close(fd);
         return LS_FAIL;
     }
-    if (!S_ISREG(sb.st_mode))
+    if (sb.st_size > REWRITE_FILE_MAX_SIZE)
     {
-        LS_INFO("Rewrite file [%s] is not a regular file.", path);
+        LS_ERROR("Rewrite file [%s] is larger than %d bytes.", path,
+                 REWRITE_FILE_MAX_SIZE);
         close(fd);
         return LS_FAIL;
     }
-
     off_t len = sb.st_size;
-    if (len < 0 || len > SSIZE_MAX)
-    {
-        LS_INFO("Rewrite file [%s] is too large.", path);
-        close(fd);
-        return LS_FAIL;
-    }
     char *buf = new char[len + 1];
-    char *p = buf;
-    len = read(fd, buf, len);
+    off_t total = 0;
+    while (total < len)
+    {
+        ssize_t n = read(fd, buf + total, len - total);
+        if (n <= 0)
+            break;
+        total += n;
+    }
     close(fd);
-    if (len < 0)
+    if (total < len)
     {
         LS_INFO("Rewrite file [%s] cannot be read.", path);
         delete []buf;
         return LS_FAIL;
     }
     buf[len] = 0;
-    int ret = parseRules(p, pRuleList, pMaps, pContext);
+    char *p = buf;
+    int ret = parseRules(p, pRuleList, pMaps, pContext, depth + 1,
+                         inVhRoot || isInVhArea(path));
     delete []buf;
 
     return ret;
@@ -163,7 +212,7 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
 
 int RewriteEngine::parseRules(char *&pRules, RewriteRuleList *pRuleList,
                               const RewriteMapList *pMapList,
-                              HttpContext *pContext)
+                              HttpContext *pContext, int depth, int inVhRoot)
 {
     int ret;
     int skip = 0;
@@ -268,7 +317,8 @@ int RewriteEngine::parseRules(char *&pRules, RewriteRuleList *pRuleList,
                 }
                 if (type == 1)
                 {
-                    ret = loadRewriteFile(pRules, pRuleList, pMapList, pContext);
+                    ret = loadRewriteFile(pRules, pRuleList, pMapList, pContext,
+                                          depth, inVhRoot);
                     pLast = pRuleList->tail(); //Must update pLast, otherwise cause mess up
                     /**
                      * In case the .htaccess is empty. so that the pLast can be NULL

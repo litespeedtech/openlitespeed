@@ -49,6 +49,7 @@ char      **s_nosandbox_arr_link = NULL; /* At the end of no_sandbox and sorted.
 int         s_nosandbox_force_symlink = 0;
 char       *s_nosandbox_name = NULL;
 int         s_nosandbox_added = 0;
+static uid_t s_nosandbox_refused_uid = (uid_t)-1;
 
 char *s_bwrap_var[] = {
     BWRAP_VAR_COPY,
@@ -660,6 +661,13 @@ static int new_sandbox_conn(int socket_in)
         close(socket_in);
         return -1;
     }
+    if (cr.uid == s_nosandbox_refused_uid)
+    {
+        ls_stderr("hostexec: refusing connection from the dedicated worker "
+                  "UID (pid=%d uid=%d)\n", cr.pid, cr.uid);
+        close(socket_in);
+        return -1;
+    }
 
     pid = fork();
     if (!pid)
@@ -1078,6 +1086,12 @@ static int nodef()
     DEBUG_MESSAGE("Default entries do not exist\n")
     return 1;
 }
+
+void nsnosandbox_refuse_uid(uid_t uid)
+{
+    s_nosandbox_refused_uid = uid;
+}
+
 
 int nsnosandbox_init()
 {

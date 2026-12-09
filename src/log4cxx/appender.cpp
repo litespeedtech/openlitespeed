@@ -18,6 +18,7 @@
 #include <log4cxx/appender.h>
 #include <log4cxx/layout.h>
 #include <log4cxx/loggingevent.h>
+#include <lsr/ls_odc.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +30,25 @@
 
 
 BEGIN_LOG4CXX_NS
+
+uint32_t Appender::s_iDefaultSecFlags = LS_ODC_LINK_ALWAYS;
+
+
+int Appender::openDir(const char *pPath, uint32_t sec)
+{
+    const char *pSlash = strrchr(pPath, '/');
+    if (!pSlash)
+        return ls_odc_open_dir(".", 1, sec);
+    return ls_odc_open_dir(pPath, (pSlash == pPath) ? 1 : pSlash - pPath, sec);
+}
+
+
+const char *Appender::fileName(const char *pPath)
+{
+    const char *pSlash = strrchr(pPath, '/');
+    return pSlash ? pSlash + 1 : pPath;
+}
+
 
 Appender *Appender::getAppender(const char *pName)
 {

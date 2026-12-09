@@ -434,7 +434,7 @@ int Awstats::update(const HttpVHost *pVHost)
 
     ret = renameLogFile(pLogPath, "", ".awstats");
     LOG4CXX_NS::LogRotate::postRotate(pVHost->getAccessLog()->getAppender(),
-                                      procConfig.getUid(),
+                                      procConfig.getWrkUid(),
                                       procConfig.getGid());
     if (ret == -1)
         return LS_FAIL;
@@ -468,7 +468,7 @@ int Awstats::update(const HttpVHost *pVHost)
     // rotate again and compress if required
     if (archiveFile(pLogPath, ".awstats",
                     pVHost->getAccessLog()->getCompress(),
-                    procConfig.getUid(), procConfig.getGid()) == -1)
+                    procConfig.getWrkUid(), procConfig.getGid()) == -1)
     {
         char achBuf[1024];
         ls_snprintf(achBuf, 1024, "%s%s", pLogPath, ".awstats");

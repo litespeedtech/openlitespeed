@@ -574,7 +574,6 @@ bool SslUtil::loadCA(SSL_CTX *pCtx, const char *pCAFile, const char *pCAPath,
     int ret = SSL_CTX_load_verify_locations(pCtx, pCAFile, pCAPath);
     if ((ret != 0) && cv)
     {
-        ret = SSL_CTX_set_default_verify_paths(pCtx);
         STACK_OF(X509_NAME) *pCAList = NULL;
         if (pCAFile)
             pCAList = SSL_load_client_CA_file(pCAFile);
@@ -844,13 +843,8 @@ const char *SslUtil::buildCipherList(char *buf, int iMaxBufLen, const char *pLis
         || (strncasecmp(pList, "SSLv3:", 6) == 0)
         || (strncasecmp(pList, "TLSv1:", 6) == 0))
     {
-#if OPENSSL_VERSION_NUMBER >= 0x10001000L
-        lstrncpy(buf, s_default_cipher_list, iMaxBufLen);
-#else
-        lsnprintf(buf, iMaxBufLen,
-               "RC4:HIGH:!aNULL:!MD5:!SSLv2:!eNULL:!EDH:!LOW:!EXPORT56:!EXPORT40");
-
-#endif
+        if (buf != s_default_cipher_list)
+            lstrncpy(buf, s_default_cipher_list, iMaxBufLen);
         pList = buf;
     }
     else
@@ -871,6 +865,11 @@ const char *SslUtil::buildCipherList(char *buf, int iMaxBufLen, const char *pLis
             lsnprintf(buf, iMaxBufLen, "%.*sECDHE-ECDSA-AES128-GCM-SHA256%c"
                      "ECDHE-RSA-AES128-GCM-SHA256%c%s",
                      (int)(pBegin - pList), pList, *p, *p, pBegin);
+            pList = buf;
+        }
+        else if (pList != buf)
+        {
+            lstrncpy(buf, pList, iMaxBufLen);
             pList = buf;
         }
     }
@@ -945,6 +944,11 @@ int SslUtil::getLcaseServerName(SSL *pSsl, char *name, int len)
 {
     const char *servername = SSL_get_servername(pSsl,
                              TLSEXT_NAMETYPE_host_name);
+    if (len <= 0)
+        return 0;
+    name[0] = 0;
+    if (!servername)
+        return 0;
     len -= 1;
     StringTool::strnlower(servername, name, len);
     name[len] = 0;
@@ -1049,13 +1053,23 @@ int SslUtil::lookupCertSerial(X509 *pCert, char *pBuf, int len)
     BIO *bio;
     int n;
 
+    if (len <= 0)
+        return -1;
     if ((bio = BIO_new(BIO_s_mem())) == NULL)
         return -1;
     i2a_ASN1_INTEGER(bio, X509_get_serialNumber(pCert));
-    //n = BIO_pending(bio);
-    n = BIO_read(bio, pBuf, len);
-    pBuf[n] = '\0';
+    n = BIO_pending(bio);
+    if (n > 0 && n < len)
+        n = BIO_read(bio, pBuf, n);
+    else
+        n = -1;
     BIO_free(bio);
+    if (n <= 0)
+    {
+        pBuf[0] = '\0';
+        return -1;
+    }
+    pBuf[n] = '\0';
     return n;
 }
 

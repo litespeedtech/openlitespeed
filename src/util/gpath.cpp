@@ -20,11 +20,13 @@
 #include <util/hashstringmap.h>
 
 #include <lsr/ls_fileio.h>
+#include <lsr/ls_odc.h>
 
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <sys/types.h>
@@ -579,10 +581,15 @@ int  GPath::readFile(char *pBuf, int bufLen, const char *pName,
     int fd;
     if (getAbsoluteFile(achFilePath, 512, pBase, pName) == -1)
         return LS_FAIL;
-    fd = ls_fio_open(achFilePath, O_RDONLY | O_NONBLOCK, 0644);
+    fd = ls_fio_open(achFilePath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW
+                     | O_CLOEXEC, 0644);
     if (fd == -1)
         return LS_FAIL;
-    int ret = ls_fio_read(fd, pBuf, bufLen);
+    int ret = LS_FAIL;
+    if (isSingleLinkRegular(fd))
+        ret = ls_fio_read(fd, pBuf, bufLen);
+    else
+        errno = EACCES;
     ls_fio_close(fd);
     return ret;
 }
@@ -591,12 +598,15 @@ int  GPath::writeFile(const char *pBuf, int bufLen, const char *pName,
                       int mode, const char *pBase)
 {
     char achFilePath[512];
+    char achTmp[520];
     int fd;
     if (getAbsoluteFile(achFilePath, 512, pBase, pName) == -1)
         return LS_FAIL;
-    fd = ls_fio_creat(achFilePath, mode);
+    snprintf(achTmp, sizeof(achTmp), "%s.XXXXXX", achFilePath);
+    fd = mkstemp(achTmp);
     if (fd == -1)
         return LS_FAIL;
+    fchmod(fd, mode);
     int total = 0;
     while (total < bufLen)
     {
@@ -607,6 +617,11 @@ int  GPath::writeFile(const char *pBuf, int bufLen, const char *pName,
             break;
     }
     ls_fio_close(fd);
+    if (total < bufLen || rename(achTmp, achFilePath) == -1)
+    {
+        unlink(achTmp);
+        return LS_FAIL;
+    }
     return total;
 }
 
@@ -635,6 +650,76 @@ int GPath::createMissingPath(char *pBuf, int mode, int uid, int gid)
 }
 
 
+int GPath::openDir(const char *base, const char *relative, int createMode)
+{
+    char path[PATH_MAX];
+    if (strlen(relative) >= sizeof(path))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(path, relative);
+    if (!*path || *path == '/')
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char *next;
+    for (char *name = strtok_r(path, "/", &next); fd != -1 && name;
+         name = strtok_r(NULL, "/", &next))
+    {
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        {
+            close(fd);
+            errno = EINVAL;
+            return -1;
+        }
+        int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        int child = openat(fd, name, flags);
+        if (child == -1 && errno == ENOENT && createMode >= 0
+            && (mkdirat(fd, name, createMode) == 0 || errno == EEXIST))
+            child = openat(fd, name, flags);
+        int err = errno;
+        close(fd);
+        errno = err;
+        fd = child;
+    }
+    return fd;
+}
+
+
+int GPath::openDir(const char *path, int createMode)
+{
+    // /tmp itself is a system symlink on some supported platforms.
+    if (strncmp(path, "/tmp/", 5) == 0)
+        return openDir("/tmp", path + 5, createMode);
+    if (*path == '/')
+        return openDir("/", path + 1, createMode);
+    return openDir(".", path, createMode);
+}
+
+
+int GPath::prepareDir(const char *base, const char *relative, mode_t mode,
+                      uid_t uid, gid_t gid)
+{
+    bool root = getuid() == 0;
+    int fd = openDir(base, relative, mode);
+    if (fd == -1)
+        return -1;
+    struct stat st;
+    int ret = fstat(fd, &st);
+    if (!ret && root && (st.st_uid != uid || st.st_gid != gid))
+        ret = fchown(fd, uid, gid);
+    if (!ret && root && (st.st_mode & 0777) != mode)
+        ret = fchmod(fd, mode);
+    int err = errno;
+    close(fd);
+    errno = err;
+    return ret;
+}
+
+
 int GPath::safeCreateFile( const char *pFile, int mode)
 {
     char achTmp[4096];
@@ -655,10 +740,269 @@ int GPath::safeCreateFile( const char *pFile, int mode)
             errno = err_save;
         }
         else
-            chmod(pFile, mode);
+            fchmod(fd, mode);
     }
     return fd;
 }
+
+
+bool GPath::isSingleLinkRegular(int fd, struct stat *pSt)
+{
+    struct stat st;
+    if (!pSt)
+        pSt = &st;
+    return fstat(fd, pSt) == 0 && S_ISREG(pSt->st_mode) && pSt->st_nlink == 1;
+}
+
+
+int GPath::adoptServerDir(const char *pDir, int uid, int gid, int mode,
+                          int created)
+{
+    char achDir[4096];
+    size_t len = strlen(pDir);
+    while (len > 1 && pDir[len - 1] == '/')
+        --len;
+    if (len == 0 || len >= sizeof(achDir))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(achDir, pDir, len);
+    achDir[len] = 0;
+    int fd = open(achDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return -1;
+    int ret = adoptServerDir(fd, uid, gid, mode, created);
+    int err = errno;
+    close(fd);
+    errno = err;
+    return ret;
+}
+
+
+int GPath::adoptServerDir(int fd, int uid, int gid, int mode, int created)
+{
+    struct stat st;
+    if (fstat(fd, &st) == -1)
+        return -1;
+    if (st.st_uid == (uid_t)uid || (created && st.st_uid == geteuid()))
+    {
+        //Best effort, as before: a non-root server may not own the group.
+        if ((st.st_uid != (uid_t)uid || st.st_gid != (gid_t)gid)
+            && fchown(fd, uid, gid) == -1)
+        {}
+        if ((st.st_mode & 07777) != (mode_t)mode && fchmod(fd, mode) == -1)
+        {}
+        return 0;
+    }
+    if (st.st_uid == 0)
+        return 1;
+    errno = EPERM;
+    return -1;
+}
+
+
+// Opens a link at pName to a directory and checks it against linkRule.
+// Returns the fd, -1 to replace the link, or -2 to keep it (a root-owned
+// link whose target is not available).
+static int openLinkedDir(int parentFd, const char *pName, uint32_t linkRule)
+{
+    uint32_t rule = linkRule & LS_ODC_SEC_LINK_MASK;
+    if (rule == LS_ODC_LINK_NEVER)
+        return -1;
+    int fd = openat(parentFd, pName, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat link, target;
+    if (fstatat(parentFd, pName, &link, AT_SYMLINK_NOFOLLOW) == -1
+        || !S_ISLNK(link.st_mode))
+    {
+        if (fd != -1)
+            close(fd);
+        return -1;
+    }
+    if (fd == -1)
+        return (link.st_uid == 0) ? -2 : -1;
+    if (fstat(fd, &target) == 0
+        && (rule == LS_ODC_LINK_ALWAYS || link.st_uid == 0
+            || (rule == LS_ODC_LINK_OWNER && link.st_uid == target.st_uid)))
+        return fd;
+    close(fd);
+    return -1;
+}
+
+
+int GPath::openDirAt(int parentFd, const char *pName, int mode,
+                     uint32_t linkRule, int *pCreated, int *pReplaced)
+{
+    if (pCreated)
+        *pCreated = 0;
+    if (pReplaced)
+        *pReplaced = 0;
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        struct stat st;
+        if (fstatat(parentFd, pName, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        {
+            if (S_ISDIR(st.st_mode))
+            {
+                int fd = openat(parentFd, pName, O_RDONLY | O_DIRECTORY
+                                | O_NOFOLLOW | O_CLOEXEC);
+                if (fd != -1 || (errno != ELOOP && errno != ENOTDIR))
+                    return fd;
+                continue;
+            }
+            if (S_ISLNK(st.st_mode))
+            {
+                int fd = openLinkedDir(parentFd, pName, linkRule);
+                if (fd >= 0)
+                    return fd;
+                if (fd == -2)
+                {
+                    errno = ENOENT;
+                    return -1;
+                }
+            }
+            if (unlinkat(parentFd, pName, 0) == -1 && errno != ENOENT)
+                return -1;
+            if (pReplaced)
+                *pReplaced = 1;
+        }
+        else if (errno != ENOENT)
+            return -1;
+        if (mkdirat(parentFd, pName, mode) == -1)
+        {
+            if (errno == EEXIST)
+                continue;
+            return -1;
+        }
+        if (pCreated)
+            *pCreated = 1;
+        int fd = openat(parentFd, pName,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd != -1 || (errno != ELOOP && errno != ENOTDIR))
+            return fd;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+
+int GPath::openOwnedDir(int parentFd, const char *pName, uid_t uid,
+                        gid_t gid, mode_t mode, int *pReplaced)
+{
+    int fd = openDirAt(parentFd, pName, mode, LS_ODC_LINK_OWNER, NULL,
+                       pReplaced);
+    if (fd == -1)
+        return -1;
+    struct stat st;
+    int ret = fstat(fd, &st);
+    if (ret == 0 && getuid() == 0)
+    {
+        if (st.st_uid != uid || st.st_gid != gid)
+            ret = fchown(fd, uid, gid);
+    }
+    else if (ret == 0 && st.st_uid != getuid())
+    {
+        errno = EPERM;
+        ret = -1;
+    }
+    if (ret == 0 && (st.st_mode & 07777) != mode)
+        ret = fchmod(fd, mode);
+    if (ret == -1)
+    {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
+
+uint32_t GPath::linkRule()
+{
+    return ls_odc_can_check_links() ? LS_ODC_LINK_OWNER : LS_ODC_LINK_ALWAYS;
+}
+
+
+bool GPath::hasDotDot(const char *pPath, const char *pEnd)
+{
+    const char *p = pPath;
+    while (p < pEnd)
+    {
+        const char *pSlash = p;
+        while (pSlash < pEnd && *pSlash != '/')
+            ++pSlash;
+        if (pSlash - p == 2 && p[0] == '.' && p[1] == '.')
+            return true;
+        p = pSlash + 1;
+    }
+    return false;
+}
+
+
+static size_t parentLength(const char *pPath, size_t len)
+{
+    const char *p = pPath + len;
+    while (p > pPath && *--p != '/')
+        ;
+    return (p == pPath) ? 1 : p - pPath;
+}
+
+
+int GPath::openServerDir(const char *pPath, int mode, uint32_t sec,
+                         int *pCreated)
+{
+    char achPath[4096];
+    size_t len = strlen(pPath);
+    while (len > 1 && pPath[len - 1] == '/')
+        --len;
+    *pCreated = 0;
+    if (*pPath != '/' || len <= 1 || len >= sizeof(achPath))
+    {
+        errno = (len >= sizeof(achPath)) ? ENAMETOOLONG : EINVAL;
+        return -1;
+    }
+    memcpy(achPath, pPath, len);
+    achPath[len] = 0;
+
+    size_t have = parentLength(achPath, len);
+    int fd = ls_odc_open_dir(achPath, have, sec);
+    while (fd == -1 && errno == ENOENT && have > 1)
+    {
+        have = parentLength(achPath, have);
+        fd = ls_odc_open_dir(achPath, have, sec);
+    }
+    if (fd == -1)
+        return -1;
+
+    char *p = achPath + have;
+    char *pEnd = achPath + len;
+    while (p < pEnd)
+    {
+        if (*p == '/')
+        {
+            ++p;
+            continue;
+        }
+        char *pName = p;
+        while (p < pEnd && *p != '/')
+            ++p;
+        *p = 0;
+        int made;
+        int next = openDirAt(fd, pName, mode, sec, &made, NULL);
+        int err = errno;
+        close(fd);
+        errno = err;
+        if (next == -1)
+            return -1;
+        fd = next;
+        *pCreated = made;
+        if (p < pEnd)
+            *p++ = '/';
+    }
+    return fd;
+}
+
 
 
 

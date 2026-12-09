@@ -101,6 +101,7 @@ plainconfKeywords plainconf::sKeywords[] =
     {"cgidsock",                                 NULL},
     {"cgirlimit",                                NULL},
     {"cgroups",                                  NULL},
+    {"challenge",                                NULL},
     {"checksymbollink",                          NULL},
     {"chrootmode",                               NULL},
     {"chrootpath",                               NULL},
@@ -360,6 +361,8 @@ plainconfKeywords plainconf::sKeywords[] =
     {"websocket",                                NULL},
     {"websocketlist",                            NULL},//!!
     {"workers",                                  NULL},
+    {"workeruser",                               NULL},
+    {"workervault",                              NULL},
     {"workingdir",                               NULL},
     {"zconfadclist",                             NULL},
     {"zconfauth",                                NULL},

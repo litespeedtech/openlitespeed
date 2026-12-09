@@ -20,6 +20,8 @@
 #include "gpathtest.h"
 #include <util/gpath.h>
 
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 #include "unittest-cpp/UnitTest++.h"
@@ -259,6 +261,25 @@ TEST(GPathTest_cleanTrailingDotSegments)
 
     strcpy(buf, "/..");
     CHECK_EQUAL(-1, GPath::clean(buf, strlen(buf)));
+}
+
+TEST(GPathTest_workerDirectory)
+{
+    char base[] = "/tmp/ols-dir-XXXXXX";
+    CHECK(mkdtemp(base) != NULL);
+    char link[128], target[128], child[128];
+    snprintf(link, sizeof(link), "%s/link", base);
+    snprintf(target, sizeof(target), "%s/state", base);
+    snprintf(child, sizeof(child), "%s/state/ocspcache", base);
+    CHECK_EQUAL(0, GPath::prepareDir(base, "state/ocspcache", 0700,
+                                     getuid(), getgid()));
+    CHECK_EQUAL(0, symlink("state", link));
+    CHECK_EQUAL(-1, GPath::prepareDir(base, "link/", 0755, getuid(), getgid()));
+    CHECK_EQUAL(-1, GPath::openDir(base, "link/ocspcache"));
+    CHECK_EQUAL(0, unlink(link));
+    CHECK_EQUAL(0, rmdir(child));
+    CHECK_EQUAL(0, rmdir(target));
+    CHECK_EQUAL(0, rmdir(base));
 }
 
 #endif

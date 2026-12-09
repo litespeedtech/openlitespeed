@@ -292,7 +292,11 @@ int get_moov(int
         for (i = 0; i < moov.track_num; i++)
             moov.trak[i].mdia.minf.stbl.stco_co64.deltaOffset = t;
 
-        moov_write_chunk(moov_data, & moov);
+        if (moov_write_chunk(moov_data, &moov) == -1)
+        {
+            fail = 1;
+            break;
+        }
         break;
     }
     while (1);
@@ -1064,16 +1068,31 @@ static int stbl_read(unsigned char *buf, void *box)
 
     unsigned char *entry = (unsigned char *)stbl_box->stsc.Entries;
     unsigned char *end = entry + (uint64_t)stbl_box->stsc.Count * 3 * 4;
+    uint64_t sampleCount = 0;
+    uint32_t firstChunk = 0, samplesPerChunk = 0;
+    if (entry == end || bytes_read(entry, 4) != 1)
+        return (0);
     for (; entry < end; entry += 3 * 4)
     {
-        if (bytes_read(entry, 4) > stbl_box->stco_co64.OffsetCount)
+        uint32_t nextChunk = bytes_read(entry, 4);
+        if (nextChunk > stbl_box->stco_co64.OffsetCount)
         {
 #ifdef UNIT_TEST
             printf("Error: stsc entry exceeds chunk offset table\n");
 #endif
             return (0);
         }
+        if (firstChunk != 0)
+            sampleCount += (uint64_t)(nextChunk - firstChunk) * samplesPerChunk;
+        firstChunk = nextChunk;
+        samplesPerChunk = bytes_read(entry + 4, 4);
     }
+    sampleCount += (uint64_t)(stbl_box->stco_co64.OffsetCount - firstChunk + 1)
+                   * samplesPerChunk;
+    if (stbl_box->stts.SampleCount != stbl_box->stsz.SizeCount)
+        return (0);
+    if (sampleCount != stbl_box->stsz.SizeCount)
+        return (0);
     return (1);
 }
 
@@ -1157,10 +1176,12 @@ static int stts_read(unsigned char *buf, void *box)
 #endif
         return (0);
     }
+    uint64_t sampleCount = 0;
     for (unsigned char *entry = sub_buf, *end = sub_buf + tableBytes;
          entry < end; entry += 2 * 4)
     {
-        if (bytes_read(entry, 4) == 0
+        uint32_t count = bytes_read(entry, 4);
+        if (count == 0
             || bytes_read(entry + 4, 4) == 0)
         {
 #ifdef UNIT_TEST
@@ -1168,7 +1189,11 @@ static int stts_read(unsigned char *buf, void *box)
 #endif
             return (0);
         }
+        sampleCount += count;
+        if (sampleCount > UINT32_MAX)
+            return (0);
     }
+    stts_box->SampleCount = sampleCount;
 #ifdef UNIT_TEST
     if (tableBytes != (uint64_t)(boundry - sub_buf))
         printf("Warn: stts size not exactly match\n");
@@ -1214,10 +1239,8 @@ static int stsz_read(unsigned char *buf, void *box)
         }
         stsz_box->SizeTable = (UI32 *)sub_buf;
     }
-#ifdef UNIT_TEST
     if (tableBytes != (uint64_t)(boundry - sub_buf))
-        printf("Warn: stsz size not exactly match\n");
-#endif
+        return (0);
 
     return (1);
 }
@@ -1476,8 +1499,11 @@ static unsigned char *stsz_write(unsigned char *dst, void *box,
 
     if (stsz_box->ConstantSize > 0)
     {
-        memcpy(dst, buf, stsz_box->header.ExtendedSize);
-        return (dst + stsz_box->header.ExtendedSize);
+        dst = boxheader_write(dst, &stsz_box->header);
+        memcpy(dst, buf + stsz_box->header.length, 1 + 3 + 4 * 2);
+        bytes_write(dst + 1 + 3 + 4, 4,
+                    stsz_box->newLastEntry - stsz_box->newFirstEntry + 1);
+        return (dst + 1 + 3 + 4 * 2);
     }
     dst = boxheader_write(dst, & stsz_box->header);
     buf += stsz_box->header.length;
@@ -1631,6 +1657,12 @@ static int calc_new_moov_diff(moov_t *moov_box, float start_time,
                                 stbl->stts.Count);
         c2 = sample_to_chunk(s2, (unsigned char *)stbl->stsc.Entries,
                              stbl->stsc.Count, max_chunk, & s2_1, & s2);
+
+        if (s1 == 0 || s2 == 0 || s2 < s1
+            || s2 > stbl->stsz.SizeCount
+            || c1 == 0 || c2 == 0 || c2 < c1
+            || c1 > max_chunk || c2 > max_chunk)
+            return (0);
 
         stss_adjust(&stbl->stss, s1, s2);
         stsc_adjust(&stbl->stsc, c1, c2, (unsigned char *)stbl->stsc.Entries);
@@ -1872,13 +1904,12 @@ static uint32_t stts_adjust(stts_t *stts, uint32_t s1, uint32_t s2,
 
 static uint32_t stsz_adjust(stsz_t *stsz, uint32_t s1, uint32_t s2)
 {
+    stsz->newFirstEntry = s1 - 1;
+    stsz->newLastEntry = s2 - 1;
     if (stsz->ConstantSize > 0)
         return (1);
 
-    stsz->newFirstEntry = s1 - 1;
-    stsz->newLastEntry = s2 - 1;
-
-    stsz->header.deltaSize = -1 * ((stsz->SizeCount - (s2 - s1 + 1)) * 4);
+    stsz->header.deltaSize = -(int64_t)(stsz->SizeCount - (s2 - s1 + 1)) * 4;
     return (1);
 }
 
@@ -1905,8 +1936,8 @@ static uint32_t stco_co64_adjust(stco_co64_t *stco_co64, uint32_t c1,
         ot = bytes_read(buf + (c1 - 1) * 8, 8);
         break;
     }
-    stco_co64->header.deltaSize = -1 * (stco_co64->OffsetCount -
-                                        (c2 - c1 + 1)) * t;
+    stco_co64->header.deltaSize =
+        -(int64_t)(stco_co64->OffsetCount - (c2 - c1 + 1)) * t;
     stco_co64->firstChunkOffset = ot;
 
     return (1);
@@ -2381,6 +2412,8 @@ static int moov_write_chunk(moov_data_t     *moov_data, moov_t *moov_box)
 
     //now in_memory=1
     buf = (unsigned char *)calloc((size_t)(acc - acc_pre), 1);
+    if (!buf)
+        return (-1);
     dst = buf;
 
     if (trak_to_send == 0)

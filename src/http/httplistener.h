@@ -171,7 +171,6 @@ public:
 
     UdpListener *getQuicListener() { return m_pUdpListener;     }
 
-    void releaseReusePortSocket();
     void enableReusePort();
     void adjustFds(int iNumChildren);
     void addUdpSocket(int fd);

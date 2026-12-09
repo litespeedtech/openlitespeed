@@ -327,35 +327,76 @@ int CgidConn::buildSSIExecHeader(int checkContext)
             ret = 0;
         }
     }
-    char achBuf[40960];
-    if (memccpy(achBuf, pReal, 0, sizeof(achBuf) - 1) == NULL)
+    static const char s_achShell[] = "/bin/sh";
+    static const char s_achRespHeader[] = "printf 'Status: 200\\r\\n\\r\\n'\n";
+    char achBuf[40960 + sizeof(s_achRespHeader)];
+    int realLen = pReq->getRealPath()->len();
+    if (realLen >= 40960)
     {
         LS_ERROR(this, "[CGI] SSI exec path is too long.");
         return LS_FAIL;
     }
-    char *argv[256];
-    char **p;
-    char *pDir ;
-    SUExec::buildArgv(achBuf, &pDir, argv, 256);
-    if (pDir)
-        *(argv[0] - 1) = '/';
-    else
-        pDir = argv[0];
 
     int priority = ((CgidWorker *)getWorker())->getConfig().getPriority();
+    const RLimits *pLimits = ((CgidWorker *)getWorker())->getConfig().getRLimits();
+    int umaskVal = ServerProcessConfig::getInstance().getUMask();
+    const char *pCwd = NULL;
 
-    m_req.buildReqHeader(uid, gid, priority,
-                         ServerProcessConfig::getInstance().getUMask(),
-                         pChroot, ret, pDir, strlen(pDir),
-                         ((CgidWorker *)getWorker())->getConfig().getRLimits(), 0);
-    p = &argv[1];
-    while (*p)
+    if (checkContext)
     {
-        m_req.appendArgv(*p, strlen(*p));
-        ++p;
+        /* SSI "exec cmd": real path is "<script dir>\0<shell command>".
+         * Run "/bin/sh -c" in the script directory; the script prints the
+         * CGI response header before the command output. */
+        const char *pSep = (const char *)memchr(pReal, 0, realLen);
+        if (!pSep || uid == 0)
+        {
+            LS_ERROR(this, "[CGI] invalid SSI exec command.");
+            return LS_FAIL;
+        }
+        int dirLen = pSep - pReal;
+        int cmdLen = realLen - dirLen - 1;
+        char *p = achBuf;
+        memcpy(p, pReal, dirLen + 1);
+        pCwd = p;
+        p += dirLen + 1;
+        char *pScript = p;
+        memcpy(p, s_achRespHeader, sizeof(s_achRespHeader) - 1);
+        p += sizeof(s_achRespHeader) - 1;
+        memcpy(p, pSep + 1, cmdLen);
+        p += cmdLen;
+        *p = 0;
+
+        m_req.buildReqHeader(uid, gid, priority, umaskVal, pChroot, ret,
+                             s_achShell, sizeof(s_achShell) - 1, pLimits, 0);
+        m_req.appendArgv("-c", 2);
+        m_req.appendArgv(pScript, p - pScript);
+    }
+    else
+    {
+        char *argv[256];
+        char **p;
+        char *pDir;
+        memcpy(achBuf, pReal, realLen);
+        achBuf[realLen] = 0;
+        SUExec::buildArgv(achBuf, &pDir, argv, 256);
+        if (pDir)
+            *(argv[0] - 1) = '/';
+        else
+            pDir = argv[0];
+
+        m_req.buildReqHeader(uid, gid, priority, umaskVal, pChroot, ret,
+                             pDir, strlen(pDir), pLimits, 0);
+        p = &argv[1];
+        while (*p)
+        {
+            m_req.appendArgv(*p, strlen(*p));
+            ++p;
+        }
     }
     m_req.appendArgv(NULL, 0);
 
+    if (pCwd)
+        m_req.add("LS_CWD", pCwd);
     HttpCgiTool::buildEnv(&m_req, pSession);
 
     m_req.finalize(s_id++, ((CgidWorker *)

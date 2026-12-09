@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include <log4cxx/fileappender.h>
+#include <lsr/ls_odc.h>
 #include <util/gfactory.h>
 
 #include <errno.h>
@@ -99,6 +100,25 @@ int FileAppender::open()
     return open2();
 }
 
+static int openLogFile(int dirfd, const char *pName, int append,
+                       struct stat *pSt)
+{
+    int flag = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        int fd = ls_odc_openat(dirfd, pName, flag, 0644, LS_ODC_SEC_SPECIAL,
+                               pSt);
+        if (fd != -1)
+            return fd;
+        if ((errno != ELOOP && errno != EMLINK)
+            || unlinkat(dirfd, pName, 0) == -1)
+            return LS_FAIL;
+    }
+    errno = EACCES;
+    return LS_FAIL;
+}
+
+
 int FileAppender::open2()
 {
     if (getFlag(Appender::FLAG_PIPE))
@@ -112,29 +132,18 @@ int FileAppender::open2()
         errno = EINVAL;
         return LS_FAIL;
     }
-    int ret = lstat(pName, &st);
-    if (ret == 0)
-    {
-        if (S_ISLNK(st.st_mode))
-        {
-            if (unlink(pName) == -1)
-                return LS_FAIL;
-        }
-    }
-
-    int flag = O_WRONLY | O_CREAT;
-    if (!getAppendMode())
-        flag |= O_TRUNC ;
-    else
-        flag |= O_APPEND;
-    m_stream.open(pName, flag, 0644);
-    if (getfd() == -1)
+    int dirfd = openDir();
+    if (dirfd == -1)
         return LS_FAIL;
+    int fd = openLogFile(dirfd, fileName(pName), getAppendMode(), &st);
+    int err = errno;
+    ::close(dirfd);
+    errno = err;
+    if (fd == -1)
+        return LS_FAIL;
+    m_stream.setfd(fd);
     m_stream.setFlock(getFlock());
-
-    if (::fstat(getfd(), &st) != -1)
-        m_ino = st.st_ino;
-    fcntl(getfd(), F_SETFD, FD_CLOEXEC);
+    m_ino = st.st_ino;
     return 0;
 }
 

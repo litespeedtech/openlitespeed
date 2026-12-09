@@ -69,6 +69,7 @@ int nsnosandbox_validate_directory();
 int nsnosandbox_socket_file_name(char *file_name, int max);
 void nsnosandbox_done();
 int nsnosandbox_symlink();
+void nsnosandbox_refuse_uid(uid_t uid);
 
 #ifdef __cplusplus
 }

@@ -147,6 +147,7 @@ class HttpHeaderOps;
 
 #define BIT2_IPTOLOC            (1<<22)
 #define BIT2_CHECK_CAPTCHA      (1<<23)
+#define BIT2_RULES_PENDING      (1<<24)
 
 #define BIT2_AUTO_CONTEXT       (1<<30)
 
@@ -235,6 +236,7 @@ class HttpContext
     long                m_lHTALastMod;
     AutoStr2             *m_pRewriteBase;
     RewriteRuleList      *m_pRewriteRules;
+    char                 *m_pDeferredRules;
     const HttpContext    *m_pParent;
 
     void releaseHTAuth();
@@ -280,6 +282,8 @@ public:
     uint32_t isCacheable() const       {   return m_iConfigBits2 & BIT2_URI_CACHEABLE; }
 
     uint32_t isNullContext()           { return m_iConfigBits2 & BIT2_NULL_CONTEXT; }
+    void setRulesPending(int p)     {   setConfigBit2(BIT2_RULES_PENDING, p);  }
+    uint32_t isRulesPending() const { return m_iConfigBits2 & BIT2_RULES_PENDING; }
     uint32_t isAutoContext() const     { return m_iConfigBits2 & BIT2_AUTO_CONTEXT; }
 
     const char *getLocation() const {   return m_sLocation.c_str();    }
@@ -582,6 +586,11 @@ public:
     int configErrorPages(const XmlNode *pNode);
     int configRewriteRule(const RewriteMapList *pMapList, char *pRule,
                           const char *htaccessPath);
+    int configRewriteRules(const RewriteMapList *pMapList, const char *pRules,
+                           int autoLoadHt);
+    int loadDeferredRules(const RewriteMapList *pMapList);
+    void inheritRewriteState();
+    void refreshRewriteState();
     int configMime(const XmlNode *pContextNode);
     int configExtAuthorizer(const XmlNode *pContextNode);
     int config(const RewriteMapList *pMapList, const XmlNode *pContextNode,

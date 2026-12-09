@@ -619,7 +619,8 @@ int StaticFileHandler::process(HttpSession *pSession,
             HttpVHost *host = (HttpVHost *)pSession->getReq()->getVHost();
             host->addUrlStaticFileMatch(pInfo->getFileData(),
                                         pReq->getUrlStaticFileCacheKey(),
-                                        pReq->getUrlStaticFileCacheKeyLen());
+                                        pReq->getUrlStaticFileCacheKeyLen(),
+                                        pReq->getFileStat());
             LS_DBG_L( pSession->getLogSession(), "[static file cache] create cache." );
         }
         else
@@ -812,7 +813,6 @@ static int processRange(HttpSession *pSession, HttpReq *pReq,
     int ret = range->parse(pRange, pPool);
     if (ret)
     {
-        pReq->setContentLength(pCache->getFileSize());
         ls_xpool_free(pPool, range);
         if (ret == SC_416)    //Range unsatisfiable
         {

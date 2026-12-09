@@ -15,4 +15,5 @@ add_library(cache STATIC
     cacheconfig.cpp
     cachectrl.cpp
     cache.cpp
+    storedirs.cpp
 )

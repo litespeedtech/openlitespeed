@@ -94,6 +94,8 @@ public:
     static void setVhDomain(const char *pvhDomain)         { s_vhDomain.setStr(pvhDomain);  }
     static void setVhAliases(const char *pvhAliases)       { s_vhAliases.setStr(pvhAliases);  }
     static const char *getVhRoot()         {   return s_aVhRoot;     }
+    static void setVhRoot(const char *pVhRoot)
+    { memcpy(s_aVhRoot, pVhRoot, strlen(pVhRoot) + 1); }
     static void clearVhRoot()               {   s_aVhRoot[0] = 0;     }
     static ConfigCtx   *getCurConfigCtx()   {   return s_pCurConfigCtx; }
     //static void setCurConfigCtx( ConfigCtx* pConfigCtx ) { s_pCurConfigCtx = pConfigCtx; }
@@ -102,11 +104,20 @@ public:
     { memcpy(s_aDocRoot, pDocRoot, strlen(pDocRoot) + 1); }
     static const char *getDocRoot()         {   return s_aDocRoot;    }
 
+    // Called once the process runs inside the server chroot; getAbsolute()
+    // then stops adding the chroot prefix.
+    static void setInChroot(int inChroot)   {   s_iInChroot = inChroot;   }
+    static int isInChroot()                 {   return s_iInChroot;   }
+    // pPath as seen from inside the server chroot: without the chroot
+    // prefix if it has one.
+    static const char *skipChroot(const char *pPath);
+
 
     SslContext *newSSLContext(const XmlNode *pNode, const char *pName,
                               SslContext *pOldContext, HttpVHost *vhost);
     SslContext *justSSLContext(const XmlNode *pNode, const char *pName, 
-                               SslContext *pOldContext, UseAcme *useAcme);
+                               SslContext *pOldContext, UseAcme *useAcme,
+                               bool logAcme = true);
     void configCRL(const XmlNode *pNode, SslContext *pSSL);
     int initOcspCachePath(const char *pBase);
     int configStapling(const XmlNode *pNode, SslContextConfig *pConf);
@@ -123,6 +134,7 @@ private:
     static char            s_aVhRoot[MAX_PATH_LEN];
     static ConfigCtx      *s_pCurConfigCtx;
     static char            s_aDocRoot[MAX_PATH_LEN];
+    static int             s_iInChroot;
 
     LS_NO_COPY_ASSIGN(ConfigCtx);
 };

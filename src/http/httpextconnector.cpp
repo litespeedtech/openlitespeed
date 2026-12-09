@@ -651,8 +651,16 @@ int HttpExtConnector::sendReqBody()
     size_t size;
     char *pBuf;
     int count = 0;
+    off_t contentLen = pReq->getContentLength();
     while (((pBuf = pVMemBuf->getReadBuffer(size)) != NULL) && (size > 0))
     {
+        if (contentLen >= 0)
+        {
+            if (m_iReqBodySent >= contentLen)
+                break;
+            if ((off_t)size > contentLen - m_iReqBodySent)
+                size = contentLen - m_iReqBodySent;
+        }
         int written = getProcessor()->sendReqBody(pBuf, size);
         if (written > 0)
         {

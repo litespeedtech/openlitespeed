@@ -1538,7 +1538,13 @@ UdpListener::~UdpListener()
 //         releaseSomePacketsToSHM();
 // #endif
     cleanupPacketsIn();
-//    m_reusePortFds.releaseObjects();
+    if (getfd() != -1)
+    {
+        MultiplexerFactory::getMultiplexer()->remove(this);
+        if (m_reusePortFds.size() == 0 || m_reusePortFds[0] != getfd())
+            close(getfd());
+        setfd(-1);
+    }
 }
 
 

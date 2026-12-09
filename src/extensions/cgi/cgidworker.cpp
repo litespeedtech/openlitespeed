@@ -104,7 +104,14 @@ int CgidWorker::start(const char *pServerRoot, const char *pChroot,
     int i, n;
     memccpy(p, config.getSocket(), 0, 128);
     setURL(p);
+    // As root, bind() creates the socket with mode 0760; its group is set
+    // afterwards without following a link at the name.
+    mode_t oldMask = 0;
+    if (getuid() == 0)
+        oldMask = umask(017);
     fd = ExtWorker::startServerSock(&config, 200);
+    if (getuid() == 0)
+        umask(oldMask);
     if (fd == -1)
     {
         LS_ERROR("Cannot create a valid unix domain socket for CGI daemon.");
@@ -121,13 +128,9 @@ int CgidWorker::start(const char *pServerRoot, const char *pChroot,
         m_fdCgid = -1;
         return LS_FAIL;
     }
-    if (getuid() == 0)
-    {
-        chown(p + 5, 0, gid);
-        chmod(p + 5, 0760);
-    }
-    else
-    {}    ;//chmod(p + 5, 0700);
+    if (getuid() == 0 && lchown(p + 5, 0, gid) == -1)
+        LS_WARN("Cannot set the group of the CGI daemon socket %s: %s.",
+                p + 5, strerror(errno));
 
     if (pChroot)
     {
@@ -351,29 +354,9 @@ int CgidWorker::config(const XmlNode *pNode1)
         priority = procConfig.getPriority();
 
     char achSocket[128];
-    const char *pValue = pNode1->getChildValue("cgidSock");
-
-    if (!pValue)
-    {
-        snprintf(achSocket, 128, "uds:/%s%scgid/cgid.sock",
-                 (iChrootlen) ? psChroot : "",
-                 MainServerConfig::getInstance().getServerRoot());
-    }
-    else
-    {
-        lstrncpy(achSocket, "uds:/", sizeof(achSocket));
-
-        if (strncasecmp("uds:/", pValue, 5) == 0)
-            pValue += 5;
-
-        if ((iChrootlen) &&
-            (strncmp(pValue, psChroot, iChrootlen) == 0))
-            pValue += iChrootlen;
-
-        snprintf(achSocket, 128, "uds:/%s%s",
-                 (iChrootlen) ? psChroot : "",
-                 pValue);
-    }
+    snprintf(achSocket, 128, "uds:/%s%sadmin/cgid/cgid.sock",
+                (iChrootlen) ? psChroot : "",
+                MainServerConfig::getInstance().getServerRoot());
 
     getConfig().setSocket(achSocket);
     getConfig().setPriority(priority);

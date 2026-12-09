@@ -865,6 +865,7 @@ int Expression::eval(HttpSession *pSession, ExprRunTime *runtime,
     {
         LS_ERROR(pSession, "Infinite recursive when process expression '%s'",
                  getExprStr());
+        ret = 0;
     }
     return ret;
 }
@@ -885,6 +886,7 @@ int Expression::evalValue(HttpSession *pSession, ExprRunTime *runtime,
     {
         LS_ERROR(pSession, "Infinite recursive when process expression '%s'",
                  getExprStr());
+        ret = 0;
     }
     return ret;
 }

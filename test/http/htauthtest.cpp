@@ -22,9 +22,12 @@
 #include <http/httpstatuscode.h>
 #include <http/httpvhost.h>
 #include <http/userdir.h>
+#include <lsr/ls_odc.h>
 #include <main/configctx.h>
 #include <util/datetime.h>
 #include <util/hashdatacache.h>
+
+#include <limits.h>
 #include <util/xmlnode.h>
 #include "unittest-cpp/UnitTest++.h"
 
@@ -287,6 +290,37 @@ TEST(UserDirDetectsReplacedFile)
     CHECK(authAlice(dir, "newsecret") == 0);
 
     unlink(pPath);
+    DateTime::s_curTime = savedTime;
+}
+
+
+TEST(UserDirReadsThroughSameOwnerLink)
+{
+    char cwd[PATH_MAX], file[PATH_MAX + 32], link[PATH_MAX + 32];
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL);
+    snprintf(file, sizeof(file), "%s/htauthtest_link.passwd", cwd);
+    snprintf(link, sizeof(link), "%s/htauthtest_link.lnk", cwd);
+    time_t savedTime = DateTime::s_curTime;
+    DateTime::s_curTime = time(NULL);
+    writePasswdFile(file, s_pAliceSecret, DateTime::s_curTime - 10);
+    unlink(link);
+    CHECK(symlink("htauthtest_link.passwd", link) == 0);
+
+    PlainFileUserDir dir;
+    CHECK(dir.setDataStore(link, NULL) == 0);
+    CHECK(authAlice(dir, "secret") == 0);
+    CHECK(authAlice(dir, "wrong") == SC_401);
+
+    //Once the link's owner no longer matches, an expired entry is not
+    //renewed. Only root can change a link's owner.
+    if (ls_odc_can_check_links() && geteuid() == 0 && lchown(link, 1, 1) == 0)
+    {
+        DateTime::s_curTime += 12;
+        CHECK(authAlice(dir, "secret") == SC_401);
+    }
+
+    unlink(link);
+    unlink(file);
     DateTime::s_curTime = savedTime;
 }
 

@@ -73,7 +73,8 @@ private:
     static int processSet(HttpSession *pSession,
                           const SsiComponent *pComponent);
 
-    static int processSubReq(HttpSession *pSession, SubstItem *pItem);
+    static int processSubReq(HttpSession *pSession, const SsiComponent *pComponent,
+                             SubstItem *pItem);
 
     static int executeComponent(HttpSession *pSession,
                                 const SsiComponent *pComponent);

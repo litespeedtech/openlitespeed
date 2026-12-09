@@ -66,6 +66,7 @@ public:
     {   m_pRootContext = pContext;  }
     void setRootLocation(const char *pLocation);
     void contextInherit();
+    void inheritRewriteState(HttpContext *pContext);
 
     const HttpContext *matchIndexes(const StringList *pIndexList,
                                     AutoStr2 *&pIdx) const;

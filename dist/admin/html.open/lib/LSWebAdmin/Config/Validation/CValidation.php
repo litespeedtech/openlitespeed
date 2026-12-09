@@ -10,6 +10,7 @@ use LSWebAdmin\Config\Validation\ExtAppPostTableValidationRule;
 use LSWebAdmin\Config\Validation\ListenerPostTableValidationRule;
 use LSWebAdmin\Config\Validation\PasswordPostTableValidationRule;
 use LSWebAdmin\Config\Validation\ThrottlePostTableValidationRule;
+use LSWebAdmin\Config\Validation\WorkerVaultPostTableValidationRule;
 use LSWebAdmin\I18n\DMsg;
 use LSWebAdmin\Product\Current\DAttr;
 use LSWebAdmin\Product\Current\Service;
@@ -222,6 +223,7 @@ class CValidation
 				new PasswordPostTableValidationRule(),
 				new ExtAppPostTableValidationRule(),
 				new ThrottlePostTableValidationRule(),
+				new WorkerVaultPostTableValidationRule(),
 			];
 		}
 

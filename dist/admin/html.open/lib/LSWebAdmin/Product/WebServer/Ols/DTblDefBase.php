@@ -798,6 +798,8 @@ class DTblDefBase extends ProductDTblDefBase
 			self::NewCustFlagAttr('runningAs', DMsg::ALbl('l_runningas'), (UiDAttrBase::BM_NOFILE | UiDAttrBase::BM_NOEDIT)),
 			self::NewCustFlagAttr('user', null, (UiDAttrBase::BM_HIDE | UiDAttrBase::BM_NOEDIT), false),
 			self::NewCustFlagAttr('group', null, (UiDAttrBase::BM_HIDE | UiDAttrBase::BM_NOEDIT), false),
+			self::NewParseTextAttr('workerUser', DMsg::ALbl('l_workeruser'), '/^(?!(?:root|lsadm)$)[A-Za-z_][A-Za-z0-9_.\-]*$/', DMsg::ALbl('parse_workeruser'), true, 'workerUser'),
+			self::NewBoolAttr('workerVault', DMsg::ALbl('l_workervault')),
 			$this->_attrs['priority']->dup(null, null, 'serverPriority'),
 			ProductDTblDefBase::NewIntAttr('cpuAffinity', DMsg::ALbl('l_cpuaffinity'), true, 0, 64),
 			ProductDTblDefBase::NewSelAttr('enableLVE', DMsg::ALbl('l_enablelve'),

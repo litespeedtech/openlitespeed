@@ -47,7 +47,7 @@ public:
 
     ~ShmCacheManager();
 
-    int init(const char *pStoreDir);
+    int init(const char *pStoreDir, int dirfd, uid_t owner);
 
     int isPurged(CacheEntry *pEntry, CacheKey *pKey, bool isCheckPrivate);
     int processPurgeCmd(const char *pValue, int iValLen, time_t curTime,

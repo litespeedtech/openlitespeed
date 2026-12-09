@@ -46,6 +46,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -71,11 +72,12 @@ HttpContext::HttpContext()
     , m_iRewriteEtag(0)
     , m_iDummy(0)
     , m_iConfigBits2(BIT2_URI_CACHEABLE)
-    , m_iFeatures(BIT_F_ALLOW_BROWSE | BIT_F_INCLUDES | BIT_F_INCLUDES_NOEXEC)
+    , m_iFeatures(BIT_F_ALLOW_BROWSE | BIT_F_INCLUDES_NOEXEC)
 //    , m_iFilesMatchCtx( 0 )
     , m_lHTALastMod(0)
     , m_pRewriteBase(NULL)
     , m_pRewriteRules(NULL)
+    , m_pDeferredRules(NULL)
     , m_pParent(NULL)
 {
 }
@@ -92,6 +94,8 @@ HttpContext::~HttpContext()
         delete m_pURIMatch;
     if (m_pRewriteBase)
         delete m_pRewriteBase;
+    if (m_pDeferredRules)
+        free(m_pDeferredRules);
     releaseHTAConf();
 
     if ((m_iConfigBits & BIT_CTXINT))
@@ -583,6 +587,16 @@ int HttpContext::setAuthorizer(const HttpHandler *pHandler)
 }
 
 
+void HttpContext::inheritRewriteState()
+{
+    if (m_pParent && !(m_iConfigBits & BIT_REWRITE_ENGINE))
+    {
+        m_iRewriteEtag = (m_iRewriteEtag & ~REWRITE_MASK) |
+                         ((m_pParent->m_iRewriteEtag | REWRITE_INHERIT) & REWRITE_MASK);
+    }
+}
+
+
 static RewriteRuleList *getValidRewriteRules(
     const HttpContext *pContext)
 {
@@ -595,6 +609,23 @@ static RewriteRuleList *getValidRewriteRules(
         pContext = pContext->getParent();
     }
     return NULL;
+}
+
+
+//Repeats the rewrite part of inherit() after rules were loaded late, for
+//this context and its regex contexts.
+void HttpContext::refreshRewriteState()
+{
+    inheritRewriteState();
+    if (m_pParent && (m_iConfigBits & BIT_REWRITE_INHERIT)
+        && !(m_iConfigBits & BIT_REWRITE_RULE))
+        m_pRewriteRules = getValidRewriteRules(m_pParent);
+    if (m_pMatchList)
+    {
+        ContextList::iterator iter;
+        for (iter = m_pMatchList->begin(); iter != m_pMatchList->end(); ++iter)
+            (*iter)->refreshRewriteState();
+    }
 }
 
 
@@ -742,11 +773,7 @@ void HttpContext::inherit(const HttpContext *pRootContext)
                         (m_pParent->m_iSetUidMode & ENABLE_SCRIPT);
     }
 
-    if (!(m_iConfigBits & BIT_REWRITE_ENGINE))
-    {
-        m_iRewriteEtag = (m_iRewriteEtag & ~REWRITE_MASK) |
-                         ((m_pParent->m_iRewriteEtag | REWRITE_INHERIT) & REWRITE_MASK);
-    }
+    inheritRewriteState();
     if (!(m_iConfigBits2 & BIT2_FILES_ETAG))
     {
         m_iRewriteEtag = (m_iRewriteEtag & ~ETAG_MASK) |
@@ -1351,6 +1378,65 @@ int HttpContext::configRewriteRule(const RewriteMapList *pMapList,
 }
 
 
+int HttpContext::configRewriteRules(const RewriteMapList *pMapList,
+                                    const char *pRules, int autoLoadHt)
+{
+    if (pRules && strcasestr(pRules, "RewriteFile"))
+    {
+        if (m_pDeferredRules)
+            free(m_pDeferredRules);
+        if ((m_pDeferredRules = strdup(pRules)) == NULL)
+            return LS_FAIL;
+        setRulesPending(1);
+        return 1;
+    }
+    configRewriteRule(pMapList, (char *)pRules, NULL);
+    if (!autoLoadHt)
+        return 0;
+    setRulesPending(1);
+    return 1;
+}
+
+
+int HttpContext::loadDeferredRules(const RewriteMapList *pMapList)
+{
+    setRulesPending(0);
+    if (m_pDeferredRules)
+    {
+        char *pRules = m_pDeferredRules;
+        m_pDeferredRules = NULL;
+        RewriteRule::setLogger(NULL, TmpLogId::getLogId());
+        int ret = configRewriteRule(pMapList, pRules, NULL);
+        free(pRules);
+        return ret;
+    }
+    AutoStr2 path;
+    path.setStr(getLocation(), getLocationLen());
+    path.append(".htaccess", 9);
+    if (access(path.c_str(), F_OK) != 0)
+        return 0;
+
+    RewriteRuleList *pRuleList = NULL;
+    if (m_iConfigBits & BIT_REWRITE_RULE)
+        pRuleList = m_pRewriteRules;
+    int own = (pRuleList == NULL);
+    if (own && (pRuleList = new RewriteRuleList()) == NULL)
+        return LS_FAIL;
+
+    RewriteRule::setLogger(NULL, TmpLogId::getLogId());
+    int ret = RewriteEngine::loadRewriteFile(path.buf(), pRuleList,
+                                             pMapList, this);
+    if (own)
+    {
+        if (pRuleList->begin())
+            setRewriteRules(pRuleList);
+        else
+            delete pRuleList;
+    }
+    return ret;
+}
+
+
 int HttpContext::configMime(const XmlNode *pContextNode)
 {
     const char *pValue = pContextNode->getChildValue("addMIMEType");
@@ -1552,13 +1638,7 @@ int HttpContext::config(const RewriteMapList *pMapList,
         rules = pNode->getChildValue("rules");
     }
 
-    AutoStr2 htaccessPath;
-    if (autoLoadHt)
-    {
-        htaccessPath.setStr(getLocation(), getLocationLen());
-        htaccessPath.append(".htaccess", 9);
-    }
-    configRewriteRule(pMapList, (char *) rules, htaccessPath.c_str());
+    configRewriteRules(pMapList, rules, autoLoadHt);
 
     pNode = pContextNode->getChild("customErrorPages", 1);
     if (pNode)

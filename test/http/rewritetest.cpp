@@ -22,6 +22,7 @@
 #include <http/rewriterule.h>
 #include <http/rewriterulelist.h>
 #include <http/rewritemap.h>
+#include <main/configctx.h>
 #include <http/httpheader.h>
 #include <http/httpstatuscode.h>
 #include <util/datetime.h>
@@ -30,6 +31,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -312,4 +314,89 @@ TEST(RewriteTest_loadRewriteFileRejectsNonRegularFiles)
     unlink(regularPath);
     rmdir(testDir);
 }
+namespace
+{
+
+void writeRules(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd != -1)
+    {
+        if (write(fd, text, strlen(text))) {}
+        close(fd);
+    }
+}
+
+int countRules(RewriteRuleList &list)
+{
+    int n = 0;
+    for (RewriteRule *p = list.begin(); p; p = (RewriteRule *)p->next())
+        ++n;
+    return n;
+}
+
+}
+
+
+TEST(RewriteTest_rewriteFileLimits)
+{
+    char dir[] = "/tmp/ols-rewrite-limits-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char vh[512], doc[512], path[512], text[1024];
+    snprintf(vh, sizeof(vh), "%s/vh/", dir);
+    snprintf(doc, sizeof(doc), "%s/vh/html/", dir);
+    CHECK(mkdir(vh, 0700) == 0 && mkdir(doc, 0700) == 0);
+    ConfigCtx ctx("test", "rewrite");
+    ConfigCtx::setVhRoot(vh);
+    ConfigCtx::setDocRoot(doc);
+
+    //A file that includes itself stops at the nesting limit.
+    snprintf(path, sizeof(path), "%sself.conf", doc);
+    snprintf(text, sizeof(text), "RewriteRule ^a$ /b\nRewriteFile %s\n", path);
+    writeRules(path, text);
+    RewriteRuleList selfRules;
+    CHECK_EQUAL(0, RewriteEngine::loadRewriteFile(path, &selfRules, NULL, NULL));
+    CHECK_EQUAL(8, countRules(selfRules));
+
+    //A file in the virtual host area may include files there only.
+    snprintf(path, sizeof(path), "%s/outside.conf", dir);
+    writeRules(path, "RewriteRule ^out$ /x\n");
+    snprintf(path, sizeof(path), "%sinc.conf", doc);
+    writeRules(path, "RewriteRule ^inc$ /y\n");
+    snprintf(path, sizeof(path), "%s.htaccess", doc);
+    snprintf(text, sizeof(text),
+             "RewriteRule ^top$ /z\n"
+             "RewriteFile %s/outside.conf\n"
+             "RewriteFile %s../../outside.conf\n"
+             "RewriteFile inc.conf\n", dir, doc);
+    writeRules(path, text);
+    RewriteRuleList htRules;
+    CHECK_EQUAL(0, RewriteEngine::loadRewriteFile(path, &htRules, NULL, NULL));
+    CHECK_EQUAL(2, countRules(htRules));
+
+    //Configuration text, outside any rule file, may name any location.
+    char cfg[1024];
+    snprintf(cfg, sizeof(cfg), "RewriteFile %s/outside.conf\n", dir);
+    char *pCfg = cfg;
+    RewriteRuleList cfgRules;
+    CHECK_EQUAL(0, RewriteEngine::parseRules(pCfg, &cfgRules, NULL, NULL));
+    CHECK_EQUAL(1, countRules(cfgRules));
+
+    //Oversized rule files are refused.
+    snprintf(path, sizeof(path), "%sbig.conf", doc);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd != -1 && ftruncate(fd, 5 * 1024 * 1024) == 0);
+    if (fd != -1)
+        close(fd);
+    RewriteRuleList bigRules;
+    CHECK_EQUAL(LS_FAIL, RewriteEngine::loadRewriteFile(path, &bigRules,
+                                                        NULL, NULL));
+
+    ConfigCtx::clearVhRoot();
+    ConfigCtx::clearDocRoot();
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd)) {}
+}
+
 #endif

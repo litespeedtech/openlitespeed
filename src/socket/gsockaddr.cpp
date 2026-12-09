@@ -202,34 +202,31 @@ test_parseURL (void)
 //    "http://www.litespeedtech.com"
 int GSockAddr::setHttpUrl(const char *pHttpUrl, const int len)
 {
-    const char *httpurl = pHttpUrl;
+    const char *pEnd = pHttpUrl + len;
     char url[1024] = {0};
     const char *p, *q;
     int endPos = 0;
     int iHttps = 0;
 
-    if (((*httpurl++ | 0x20) != 'h') ||
-        ((*httpurl++ | 0x20) != 't') ||
-        ((*httpurl++ | 0x20) != 't') ||
-        ((*httpurl++ | 0x20) != 'p'))
+    if (len < 7 || strncasecmp(pHttpUrl, "http", 4) != 0)
         return -1;
+    p = pHttpUrl + 4;
 
-    if ((*httpurl | 0x20) == 's')
+    if ((*p | 0x20) == 's')
     {
         iHttps = 1;
-        ++httpurl;
+        ++p;
     }
 
-    if (*httpurl == ':')
-        p = httpurl + 3;
-    else
+    if (pEnd - p < 3 || memcmp(p, "://", 3) != 0)
         return -1;
+    p += 3;
 
-    q = strchr(p, '/');
+    q = (const char *)memchr(p, '/', pEnd - p);
     if (q)
         endPos = q - p;
     else
-        endPos = pHttpUrl + len - p;
+        endPos = pEnd - p;
 
     if( endPos >= (int)sizeof(url) - 5)
         return -1;

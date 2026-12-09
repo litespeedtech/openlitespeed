@@ -98,6 +98,7 @@ void HttpLog::init()
 {
 
     s_pLogger = Logger::getRootLogger() ;
+    Appender::setDefaultSecFlags(GPath::linkRule());
     new(achAccessLog) AccessLog("");
     Appender *appender
         = Appender::getAppender("stderr", "appender.ps");
@@ -559,11 +560,11 @@ void HttpLog::onTimer()
     {
         if (!accessLog()->isPipedLog())
             LogRotate::testAndRoll(accessLog()->getAppender(),
-                                   procConfig.getUid(), procConfig.getGid());
+                                   procConfig.getWrkUid(), procConfig.getGid());
         LogRotate::testAndRoll(logger()->getAppender(),
-                               procConfig.getUid(), procConfig.getGid());
+                               procConfig.getWrkUid(), procConfig.getGid());
         LogRotate::testAndRoll(StdErrLogger::getInstance().getAppender(),
-                               procConfig.getUid(), procConfig.getGid());
+                               procConfig.getWrkUid(), procConfig.getGid());
 
     }
 }

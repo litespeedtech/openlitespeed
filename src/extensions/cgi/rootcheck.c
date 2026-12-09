@@ -19,9 +19,11 @@
 #include "rootcheck.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
 #include <pwd.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,14 +230,6 @@ static int check_root_path(char *path, int protected_file, int require_root_owne
 }
 
 
-int check_root_exec_path(lscgid_t *cgi)
-{
-    if (geteuid() != 0 || cgi->m_data.m_uid != 0)
-        return 0;
-    return check_root_executable(cgi->m_pCGIDir);
-}
-
-
 int check_root_executable(char *path)
 {
     return check_root_path(path, 0, 1);
@@ -248,22 +242,83 @@ int check_root_protected_file(char *path)
 }
 
 
-static int copy_dir_is_root_protected(const struct stat *st)
+static int dir_is_root_protected(const struct stat *st)
 {
     return S_ISDIR(st->st_mode) && st->st_uid == 0 &&
            !(st->st_mode & (S_IWGRP | S_IWOTH));
 }
 
 
-#define COPY_WALK_MAX_LINKS 40
+#define ROOT_WALK_MAX_LINKS 40
 
-/* Resolve an absolute copy source one component at a time.  Every directory
- * traversed must be root-protected and every symlink followed root-owned.
- * The final regular file may be service-owned, but not group/other-writable.
- * Once those conditions hold, an unprivileged user cannot redirect the path;
- * callers additionally compare the result with the fd they actually read. */
-static int walk_copy_source(const char *path, struct stat *final)
+enum protected_file_use { COPY_SOURCE, ROOT_CONFIG, ROOT_EXEC };
+
+
+/* Well-known programs that can run code or other commands, or load code,
+ * as directed by their arguments or input, matched with an optional version
+ * suffix such as python3.12 or php8.3.  Such programs are run as root only
+ * through a wrapper script.  The list cannot name every such program; a
+ * rule without an argument pattern trusts its program with any arguments. */
+static int is_generic_interpreter(const char *name)
 {
+    static const char *const names[] = {
+        "sh", "bash", "rbash", "dash", "ash", "ksh", "mksh", "pdksh", "zsh",
+        "csh", "tcsh", "fish", "yash", "posh", "pwsh", "elvish", "xonsh",
+        "busybox", "toybox", "python", "pypy", "perl", "php", "php-cli",
+        "php-cgi", "php-fpm", "lsphp", "ruby", "irb", "node", "nodejs",
+        "bun", "deno", "lua", "luajit", "tclsh", "wish", "expect", "guile",
+        "java", "jrunscript", "jshell", "awk", "gawk", "mawk", "nawk",
+        "sed", "gsed", "m4", "make", "gmake", "env", "sudo", "su",
+        "runuser", "doas", "xargs", "nice", "ionice", "nohup", "timeout",
+        "setsid", "stdbuf", "chroot", "chrt", "taskset", "flock", "script",
+        "strace", "ltrace", "gdb", "nsenter", "unshare", "setpriv", "capsh",
+        "systemd-run", "watch", "time", "screen", "tmux", "pkexec", "sg",
+        "newgrp", "cgexec", "firejail", "bwrap", "unbuffer", "valgrind",
+        "perf", "find", "gfind", "parallel", "rsync", "ssh", "scp", "sftp",
+        "tar", "gtar", "bsdtar", "zip", "git", "vi", "vim", "nvim", "view",
+        "ex", "ed", "emacs", "less", "more", "most", "man", "pg", "crontab",
+        "at", "batch", "dpkg", "rpm", "apt", "apt-get", "yum", "dnf", "pip",
+        "npm", "npx", "gem", "cpan", "openssl", "tcpdump", "socat", "nc",
+        "ncat", "netcat"
+    };
+    static const char *const prefixes[] = { "ld-linux", "ld-musl", "ld.so" };
+    size_t i;
+
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
+        if (strncmp(name, prefixes[i], strlen(prefixes[i])) == 0)
+            return 1;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+    {
+        size_t len = strlen(names[i]);
+        if (strncmp(name, names[i], len) == 0)
+        {
+            const char *suffix = name + len;
+            if (!*suffix)
+                return 1;
+            if (*suffix == '-')
+                ++suffix;
+            if (*suffix >= '0' && *suffix <= '9')
+                return 1;
+        }
+    }
+    return 0;
+}
+
+
+/* Resolve an absolute path one component at a time.  Every directory
+ * traversed must be root-protected and every symlink followed root-owned.
+ * The final regular file must not be group/other-writable.  A copy source
+ * may be service-owned; a root config file or root executable must be owned
+ * by root, and a root executable must have an execute bit and must not be an
+ * interpreter.  Once those conditions hold, an unprivileged user cannot
+ * redirect the path; callers additionally compare the result with the file
+ * they actually open or run. */
+static int walk_protected_file(const char *path, enum protected_file_use use,
+                               struct stat *final)
+{
+    char *operation = use == ROOT_EXEC     ? (char *)"lscgid: root executable"
+                    : use == ROOT_CONFIG ? (char *)"lscgid: root config file"
+                                         : (char *)"lscgid: copy source";
     char cur[PATH_MAX];
     char rest[PATH_MAX];
     char next[PATH_MAX];
@@ -275,19 +330,18 @@ static int walk_copy_source(const char *path, struct stat *final)
     if (!path || *path != '/')
     {
         errno = EINVAL;
-        return root_path_error("lscgid: copy source is not absolute",
-                               (char *)(path ? path : "(null)"));
+        return root_path_error(operation, (char *)(path ? path : "(null)"));
     }
     if (snprintf(rest, sizeof(rest), "%s", path) >= (int)sizeof(rest))
     {
         errno = ENAMETOOLONG;
-        return root_path_error("lscgid: copy source", (char *)path);
+        return root_path_error(operation, (char *)path);
     }
     if (lstat("/", &st) == -1)
-        return root_path_error("lscgid: lstat() copy source directory", "/");
-    if (!copy_dir_is_root_protected(&st))
+        return root_path_error(operation, "/");
+    if (!dir_is_root_protected(&st))
         return root_path_denied(
-            "lscgid: copy source directory is not protected", "/");
+            "lscgid: path directory is not protected", "/");
     strcpy(cur, "/");
 
     p = rest;
@@ -325,7 +379,7 @@ static int walk_copy_source(const char *path, struct stat *final)
             {
                 errno = EISDIR;
                 return root_path_denied(
-                    "lscgid: copy source is not a regular file", cur);
+                    "lscgid: path is not a regular file", cur);
             }
             continue;
         }
@@ -334,31 +388,40 @@ static int walk_copy_source(const char *path, struct stat *final)
             (int)sizeof(next))
         {
             errno = ENAMETOOLONG;
-            return root_path_error("lscgid: copy source", (char *)path);
+            return root_path_error(operation, (char *)path);
         }
+        if (last && use == ROOT_EXEC && is_generic_interpreter(comp))
+            return root_path_denied(
+                "lscgid: interpreter or command launcher cannot run as "
+                "root directly, use a wrapper script", next);
         if (lstat(next, &st) == -1)
-            return root_path_error("lscgid: lstat() copy source", next);
+            return root_path_error(operation, next);
 
         if (S_ISLNK(st.st_mode))
         {
             ssize_t len;
             if (st.st_uid != 0)
                 return root_path_denied(
-                    "lscgid: copy source link is not owned by root", next);
-            if (++links > COPY_WALK_MAX_LINKS)
+                    "lscgid: path link is not owned by root", next);
+            if (++links > ROOT_WALK_MAX_LINKS)
             {
                 errno = ELOOP;
-                return root_path_error("lscgid: copy source", next);
+                return root_path_error(operation, next);
             }
-            len = readlink(next, link, sizeof(link) - 1);
+            len = readlink(next, link, sizeof(link));
             if (len <= 0)
-                return root_path_error("lscgid: readlink() copy source", next);
+                return root_path_error(operation, next);
+            if ((size_t)len == sizeof(link))
+            {
+                errno = ENAMETOOLONG;
+                return root_path_error(operation, next);
+            }
             link[len] = 0;
             if (snprintf(next, sizeof(next), "%s%s%s", link, *p ? "/" : "",
                          p) >= (int)sizeof(next))
             {
                 errno = ENAMETOOLONG;
-                return root_path_error("lscgid: copy source", (char *)path);
+                return root_path_error(operation, (char *)path);
             }
             strcpy(rest, next);
             p = rest;
@@ -371,26 +434,318 @@ static int walk_copy_source(const char *path, struct stat *final)
             if (!S_ISDIR(st.st_mode))
             {
                 errno = ENOTDIR;
-                return root_path_error("lscgid: copy source", next);
+                return root_path_error(operation, next);
             }
-            if (!copy_dir_is_root_protected(&st))
+            if (!dir_is_root_protected(&st))
                 return root_path_denied(
-                    "lscgid: copy source directory is not protected", next);
+                    "lscgid: path directory is not protected", next);
             strcpy(cur, next);
             continue;
         }
         if (!S_ISREG(st.st_mode))
             return root_path_denied(
-                "lscgid: copy source is not a regular file", next);
+                "lscgid: path is not a regular file", next);
         if (st.st_mode & (S_IWGRP | S_IWOTH))
             return root_path_denied(
-                "lscgid: copy source is writable by non-root", next);
+                "lscgid: file is writable by non-root", next);
+        if (use != COPY_SOURCE && st.st_uid != 0)
+            return root_path_denied("lscgid: file is not owned by root", next);
+        if (use == ROOT_EXEC && !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
+            return root_path_denied(
+                "lscgid: root executable is not executable", next);
         if (final)
             *final = st;
         return 0;
     }
     errno = EISDIR;
-    return root_path_denied("lscgid: copy source is not a regular file", cur);
+    return root_path_denied("lscgid: path is not a regular file", cur);
+}
+
+
+/* Executables lscgid may run as root, with any arguments, without a
+ * configuration entry: the piped loggers installed by hosting control
+ * panels. */
+static const char *const s_builtin_root_exec[] = {
+    "/usr/local/cpanel/bin/splitlogs",              /* cPanel */
+    "/usr/local/psa/admin/sbin/pipelog",            /* Plesk, RHEL layout */
+    "/opt/psa/admin/sbin/pipelog",                  /* Plesk, Debian layout */
+    "/usr/local/ispconfig/server/scripts/vlogger",  /* ISPConfig 3 */
+    "/usr/sbin/vlogger",                            /* ISPConfig 3, older */
+};
+
+typedef struct
+{
+    char    *path;
+    int      has_args;
+    regex_t  args;      /* anchored at both ends when has_args */
+} root_exec_rule_t;
+
+static root_exec_rule_t *s_root_exec_rules;
+static size_t            s_root_exec_count;
+
+
+static void free_root_exec_rules(void)
+{
+    size_t i;
+
+    for (i = 0; i < s_root_exec_count; ++i)
+    {
+        free(s_root_exec_rules[i].path);
+        if (s_root_exec_rules[i].has_args)
+            regfree(&s_root_exec_rules[i].args);
+    }
+    free(s_root_exec_rules);
+    s_root_exec_rules = NULL;
+    s_root_exec_count = 0;
+}
+
+
+static const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+
+/* Parse "<absolute path>[<blanks><regex>]" into rule.  Returns 0, -1 after
+ * reporting why the line is ignored, or -2 when memory runs out. */
+static int parse_root_exec_rule(char *line, const char *file, int lineno,
+                                root_exec_rule_t *rule)
+{
+    char *args = line + strcspn(line, " \t");
+    char resolved[PATH_MAX];
+    char *anchored;
+    int rc;
+
+    if (*line != '/')
+    {
+        fprintf(stderr, "lscgid: %s:%d: not an absolute executable path, "
+                "ignored\n", file, lineno);
+        return -1;
+    }
+    if (*args)
+    {
+        *args++ = 0;
+        args += strspn(args, " \t");
+    }
+    if (is_generic_interpreter(base_name(line)) ||
+        (realpath(line, resolved) &&
+         is_generic_interpreter(base_name(resolved))))
+    {
+        fprintf(stderr, "lscgid: %s:%d: %s is an interpreter or command "
+                "launcher, list a wrapper script instead, ignored\n", file,
+                lineno, line);
+        return -1;
+    }
+    memset(rule, 0, sizeof(*rule));
+    if (*args)
+    {
+        anchored = (char *)malloc(strlen(args) + 5);
+        if (!anchored)
+            return -2;
+        sprintf(anchored, "^(%s)$", args);
+        rc = regcomp(&rule->args, anchored, REG_EXTENDED);
+        free(anchored);
+        if (rc)
+        {
+            fprintf(stderr, "lscgid: %s:%d: invalid argument pattern, "
+                    "ignored\n", file, lineno);
+            return -1;
+        }
+        rule->has_args = 1;
+    }
+    rule->path = strdup(line);
+    if (!rule->path)
+    {
+        if (rule->has_args)
+            regfree(&rule->args);
+        return -2;
+    }
+    return 0;
+}
+
+
+int rootcheck_load_root_exec_list(char *path)
+{
+    struct stat walked, opened;
+    char line[PATH_MAX + 4096];
+    int lineno = 0, rc = 0, parsed;
+    FILE *fp;
+    int fd;
+
+    free_root_exec_rules();
+    if (access(path, F_OK) == -1 && errno == ENOENT)
+        return 0;
+    rc = walk_protected_file(path, ROOT_CONFIG, &walked);
+    if (rc)
+        return rc;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1)
+        return root_path_error("lscgid: open() root config file", path);
+    if (fstat(fd, &opened) == -1 || opened.st_dev != walked.st_dev ||
+        opened.st_ino != walked.st_ino)
+    {
+        close(fd);
+        return root_path_denied(
+            "lscgid: root config file changed while it was checked", path);
+    }
+    fp = fdopen(fd, "r");
+    if (!fp)
+    {
+        close(fd);
+        return root_path_error("lscgid: fdopen() root config file", path);
+    }
+
+    while (fgets(line, sizeof(line), fp))
+    {
+        size_t len = strlen(line);
+        char *begin = line, *end;
+        root_exec_rule_t rule, *rules;
+
+        ++lineno;
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n')
+        {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n')
+                ;
+            fprintf(stderr, "lscgid: %s:%d: line too long, ignored\n", path,
+                    lineno);
+            continue;
+        }
+        begin += strspn(begin, " \t");
+        end = begin + strlen(begin);
+        while (end > begin && strchr(" \t\r\n", end[-1]))
+            --end;
+        *end = 0;
+        if (*begin == 0 || *begin == '#')
+            continue;
+        parsed = parse_root_exec_rule(begin, path, lineno, &rule);
+        if (parsed == -2)
+            goto nomem;
+        if (parsed == -1)
+            continue;
+        rules = (root_exec_rule_t *)realloc(
+            s_root_exec_rules, (s_root_exec_count + 1) * sizeof(*rules));
+        if (!rules)
+        {
+            free(rule.path);
+            if (rule.has_args)
+                regfree(&rule.args);
+            goto nomem;
+        }
+        s_root_exec_rules = rules;
+        s_root_exec_rules[s_root_exec_count++] = rule;
+    }
+    if (ferror(fp))
+    {
+        rc = root_path_error("lscgid: read root config file", path);
+        free_root_exec_rules();
+    }
+    fclose(fp);
+    return rc;
+
+nomem:
+    errno = ENOMEM;
+    rc = root_path_error("lscgid: root config file", path);
+    free_root_exec_rules();
+    fclose(fp);
+    return rc;
+}
+
+
+/* The arguments after argv[0] joined by single spaces, or NULL when an
+ * argument is empty or holds a blank or control character, so that each
+ * joined string stands for exactly one argument list. */
+static char *join_root_exec_args(char **argv)
+{
+    size_t len = 0, i;
+    char *joined, *p;
+
+    for (i = 1; argv[i]; ++i)
+    {
+        const unsigned char *c = (const unsigned char *)argv[i];
+        if (!*c)
+            return NULL;
+        for (; *c; ++c)
+            if (*c <= ' ' || *c == 0x7f)
+                return NULL;
+        len += strlen(argv[i]) + 1;
+    }
+    joined = (char *)malloc(len + 1);
+    if (!joined)
+        return NULL;
+    p = joined;
+    for (i = 1; argv[i]; ++i)
+    {
+        if (i > 1)
+            *p++ = ' ';
+        strcpy(p, argv[i]);
+        p += strlen(p);
+    }
+    *p = 0;
+    return joined;
+}
+
+
+static int root_exec_allowed(lscgid_t *cgi)
+{
+    const char *path = cgi->m_pCGIDir;
+    char *joined = NULL;
+    int joined_done = 0, allowed = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(s_builtin_root_exec) / sizeof(s_builtin_root_exec[0]);
+         ++i)
+        if (strcmp(path, s_builtin_root_exec[i]) == 0)
+            return 1;
+    for (i = 0; !allowed && i < s_root_exec_count; ++i)
+    {
+        root_exec_rule_t *rule = &s_root_exec_rules[i];
+        regmatch_t match;
+
+        if (strcmp(path, rule->path) != 0)
+            continue;
+        if (!rule->has_args)
+        {
+            allowed = 1;
+            break;
+        }
+        if (!joined_done)
+        {
+            joined = join_root_exec_args(cgi->m_argv);
+            joined_done = 1;
+        }
+        if (joined && regexec(&rule->args, joined, 1, &match, 0) == 0 &&
+            match.rm_so == 0 && (size_t)match.rm_eo == strlen(joined))
+            allowed = 1;
+    }
+    free(joined);
+    return allowed;
+}
+
+
+int check_root_exec_path(lscgid_t *cgi, int use_allow_list)
+{
+    struct stat walked, actual;
+    char *path = cgi->m_pCGIDir;
+    int rc;
+
+    if (geteuid() != 0 || cgi->m_data.m_uid != 0)
+        return 0;
+    if (!use_allow_list)
+        return check_root_executable(path);
+    if (*path != '/' || !root_exec_allowed(cgi))
+        return root_path_denied(
+            "lscgid: command is not allowed to run as root", path);
+    rc = walk_protected_file(path, ROOT_EXEC, &walked);
+    if (rc)
+        return rc;
+    if (stat(path, &actual) == -1)
+        return root_path_error("lscgid: stat() root executable", path);
+    if (actual.st_dev != walked.st_dev || actual.st_ino != walked.st_ino)
+        return root_path_denied(
+            "lscgid: root executable changed while it was checked", path);
+    return 0;
 }
 
 
@@ -402,7 +757,7 @@ int check_root_copy_source(char *path)
     int rc;
 
     s_error_callback = NULL;
-    rc = walk_copy_source(path, NULL);
+    rc = walk_protected_file(path, COPY_SOURCE, NULL);
     s_error_callback = saved;
     return rc;
 }
@@ -415,7 +770,7 @@ int check_root_copy_source_fd(char *path, int fd)
     int rc;
 
     s_error_callback = NULL;
-    rc = walk_copy_source(path, &walked);
+    rc = walk_protected_file(path, COPY_SOURCE, &walked);
     if (!rc)
     {
         if (fstat(fd, &opened) == -1)

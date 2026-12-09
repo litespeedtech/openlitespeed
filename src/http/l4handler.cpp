@@ -136,33 +136,47 @@ int L4Handler::onWriteEx()
 }
 
 
-void L4Handler::buildWsReq(HttpReq &req, const char *pIP, int iIpLen,
-                           const char *url, int url_len)
+int L4Handler::buildWsReq(HttpReq &req, const char *pIP, int iIpLen,
+                          const char *url, int url_len)
 {
     int hasSlashR = 1; //"\r\n"" or "\n"
     LoopBuf *pBuff = m_pL4conn->getBuf();
-    if (url == NULL)
+    const char *pHeaders = req.getOrgReqLine();
+    int headersLen = req.getHttpHeaderLen();
+    int methodLen = 0;
+    if (url != NULL)
     {
-        pBuff->append(req.getOrgReqLine(), req.getHttpHeaderLen());
+        methodLen = HttpMethod::getLen(req.getMethod());
+        pHeaders += req.getOrgReqLineLen();
+        headersLen -= req.getOrgReqLineLen();
     }
-    else
+
+    // Drop the empty line that ends the header block; it is re-added
+    // after the forwarded headers.
+    if (headersLen < 2 || pHeaders[headersLen - 1] != '\n')
+        return LS_FAIL;
+    if (pHeaders[headersLen - 2] == '\n')
+        hasSlashR = 0;
+    else if (headersLen < 3 || pHeaders[headersLen - 2] != '\r')
+        return LS_FAIL;
+    headersLen -= hasSlashR + 1;
+
+    int total = headersLen + 17 + iIpLen + (hasSlashR ? 4 : 2);
+    if (url != NULL)
+        total += methodLen + 1 + url_len + 9;
+    if (req.isHttps())
+        total += 26;
+    if (pBuff->guarantee(total) == -1)
+        return LS_FAIL;
+
+    if (url != NULL)
     {
-        pBuff->append(HttpMethod::get(req.getMethod()),
-                      HttpMethod::getLen(req.getMethod()));
+        pBuff->append(HttpMethod::get(req.getMethod()), methodLen);
         pBuff->append(' ');
         pBuff->append(url, url_len);
         pBuff->append(" HTTP/1.1", 9);
-        pBuff->append(req.getOrgReqLine() + req.getOrgReqLineLen(),
-                      req.getHttpHeaderLen() - req.getOrgReqLineLen());
     }
-    char *pBuffEnd = pBuff->end();
-    assert(pBuffEnd[-1] == '\n');
-    if (pBuffEnd[-2] == 'n')
-        hasSlashR = 0;
-    else
-        assert(pBuffEnd[-2] == '\r');
-
-    pBuff->used(-1 * hasSlashR - 1);
+    pBuff->append(pHeaders, headersLen);
     if (req.isHttps())
         pBuff->append("X-Forwarded-Proto: https\r\n", 26);
     pBuff->append("X-Forwarded-For: ", 17);
@@ -175,6 +189,7 @@ void L4Handler::buildWsReq(HttpReq &req, const char *pIP, int iIpLen,
     LS_DBG_L(getLogSession(),
              "L4Handler: init WebSocket, reqheader [%.*s]",
              req.getHttpHeaderLen(), req.getOrgReqLine() );
+    return LS_OK;
 }
 
 
@@ -182,7 +197,13 @@ int L4Handler::init(HttpReq &req, const char *pAddrStr,
                     const char *pIP, int iIpLen, bool ssl,
                     const char *url, int url_len)
 {
-    buildWsReq(req, pIP, iIpLen, url, url_len);
+    if (buildWsReq(req, pIP, iIpLen, url, url_len) != LS_OK)
+    {
+        LS_ERROR(getLogSession(), "L4Handler: failed to build WebSocket "
+                 "request header.");
+        closeBothConnection();
+        return LS_FAIL;
+    }
 
     int ret = m_pL4conn->init(pAddrStr, ssl);
     if (ret != 0)
@@ -196,7 +217,13 @@ int L4Handler::init(HttpReq &req, const GSockAddr *pGSockAddr,
                     const char *pIP, int iIpLen, bool ssl,
                     const char *url, int url_len)
 {
-    buildWsReq(req, pIP, iIpLen, url, url_len);
+    if (buildWsReq(req, pIP, iIpLen, url, url_len) != LS_OK)
+    {
+        LS_ERROR(getLogSession(), "L4Handler: failed to build WebSocket "
+                 "request header.");
+        closeBothConnection();
+        return LS_FAIL;
+    }
 
     int ret = m_pL4conn->init(pGSockAddr, ssl);
     if (ret != 0)

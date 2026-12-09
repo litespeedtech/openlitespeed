@@ -12,11 +12,7 @@ extern "C"
 {
 #endif
 
-#include <fcntl.h>
-// For systems where it's not supported in compile
-#ifndef O_PATH
-#define O_PATH              010000000
-#endif
+#include <lsr/ls_fcntl.h>
 #include <sched.h>
 #ifndef CLONE_NEWCGROUP
 #define CLONE_NEWCGROUP 0x02000000

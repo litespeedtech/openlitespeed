@@ -317,14 +317,15 @@ int JkAjp13::buildReq(HttpSession *pSession, char *&p, char *pEnd)
         X509 *pClientCert = pCrypto->getPeerCertificate();
         if (pClientCert)
         {
-            n = SslCert::PEMWriteCert(pClientCert, p + 3, pEnd - p);
-            if ((n > 0) && (n < pEnd2 - p))
+            n = SslCert::PEMWriteCert(pClientCert, p + 3, pEnd2 - p - 4);
+            if ((n > 0) && (n <= pEnd2 - p - 4))
             {
                 *p++ = AJP_A_SSL_CERT;
                 appendInt(p, n);
                 p += n;
                 *p++ = 0;
             }
+            X509_free(pClientCert);
         }
     }
 

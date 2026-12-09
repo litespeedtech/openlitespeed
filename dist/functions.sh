@@ -650,6 +650,24 @@ util_mkdir()
 }
 
 
+# Creates a directory only when nothing is at the name, for directories
+# whose parent the server user owns; the server sets owner and mode of an
+# existing one at startup.
+util_mkdir_new()
+{
+    OWNER=$1
+    PERM=$2
+    shift
+    shift
+    for arg
+      do
+      if mkdir -m "$PERM" "$LSWS_HOME/$arg" 2>/dev/null; then
+          chown -h "$OWNER" "$LSWS_HOME/$arg"
+      fi
+    done
+}
+
+
 util_cpfile()
 {
     OWNER=$1
@@ -888,6 +906,34 @@ create_lsadm_solaris()
     
 }
 
+# Dedicated account and group for "workerUser lswrkr". Workers run with the
+# web server group and the groups of the server user, not this group;
+# external applications keep running as the server user.
+create_lswrkr()
+{
+    if id lswrkr 1>/dev/null 2>&1; then
+        return
+    fi
+    if [ "x$SYS_NAME" = "xLinux" ]; then
+        groupadd -r lswrkr 2>/dev/null
+        useradd -g lswrkr -d / -r -M -s /sbin/nologin lswrkr
+    elif [ "x$SYS_NAME" = "xFreeBSD" ] || [ "x$SYS_NAME" = "xNetBSD" ]; then
+        pw group add lswrkr 2>/dev/null
+        pw user add -g lswrkr -d / -s /usr/sbin/nologin -n lswrkr
+    elif [ "x$SYS_NAME" = "xSunOS" ]; then
+        groupadd lswrkr 2>/dev/null
+        useradd -g lswrkr -d / -s /bin/false lswrkr
+    fi
+}
+
+# The configuration template enables "workerUser lswrkr"; comment it out when
+# the account is not available, so the server keeps running workers as "user".
+disable_worker_user()
+{
+    CONF="$LSINSTALL_DIR/conf/httpd_config.conf"
+    sed -e 's/^workerUser /#workerUser /' "$CONF" > "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
+}
+
 
 cleanupStaleExtappSockets()
 {
@@ -911,9 +957,11 @@ installation_lscpd()
         elif [ "x$SYS_NAME" = "xSunOS" ]; then
             create_lsadm_solaris
         fi 
-        grep "^lsadm:" /etc/passwd 1>/dev/null 2>&1
-        if [ $? -eq 0 ]; then
+        if id lsadm 1>/dev/null 2>&1; then
             CONF_OWN="lsadm:lsadm"
+        else
+            echo "[ERROR] Cannot create user lsadm, which owns the configuration. Installation aborted."
+            exit 1
         fi
         SDIR_OWN="root:$ROOTGROUP"
         LOGDIR_OWN="root:$WS_GROUP"
@@ -926,7 +974,8 @@ installation_lscpd()
     util_mkdir "$SDIR_OWN" $DIR_MOD  bin conf fcgi-bin php lib modules  share share/autoindex share/autoindex/icons
     util_mkdir "$LOGDIR_OWN" "0750" logs
     util_mkdir "$CONF_OWN" $SDIR_MOD   phpbuild
-    util_mkdir "$DIR_OWN" $SDIR_MOD tmp tmp/ocspcache autoupdate cyberpanel
+    util_mkdir "$DIR_OWN" $SDIR_MOD tmp autoupdate cyberpanel
+    util_mkdir_new "$DIR_OWN" $SDIR_MOD tmp/ocspcache
     
     cleanupStaleExtappSockets
 
@@ -968,14 +1017,22 @@ installation()
         elif [ "x$SYS_NAME" = "xSunOS" ]; then
             create_lsadm_solaris
         fi 
-        grep "^lsadm:" /etc/passwd 1>/dev/null 2>&1
-        if [ $? -eq 0 ]; then
+        create_lswrkr
+        if ! id lswrkr 1>/dev/null 2>&1; then
+            echo "[WARNING] Cannot create user lswrkr; workers will run as $WS_USER."
+            disable_worker_user
+        fi
+        if id lsadm 1>/dev/null 2>&1; then
             CONF_OWN="lsadm:lsadm"
+        else
+            echo "[ERROR] Cannot create user lsadm, which owns the configuration. Installation aborted."
+            exit 1
         fi
         SDIR_OWN="root:$ROOTGROUP"
         LOGDIR_OWN="root:$WS_GROUP"
         chown $SDIR_OWN $LSWS_HOME
     else
+        disable_worker_user
         SDIR_OWN=$DIR_OWN
         LOGDIR_OWN=$DIR_OWN
     fi
@@ -989,10 +1046,10 @@ installation()
     util_mkdir "$SDIR_OWN" $DIR_MOD admin bin docs fcgi-bin lsrecaptcha php lib modules backup autoupdate tmp cachedata gdata docs/css docs/img docs/ja-JP docs/zh-CN add-ons share share/autoindex share/autoindex/icons admin/fcgi-bin admin/html.$VERSION admin/html.disabled admin/misc lsns lsns/bin lsns/conf
     util_mkdir "$LOGDIR_OWN" "0750" logs admin/logs lsns/logs
     util_mkdir "$CONF_OWN" $SDIR_MOD conf conf/cert conf/templates conf/vhosts conf/vhosts/Example admin/conf admin/tmp phpbuild
-    util_mkdir "$SDIR_OWN" $SDIR_MOD cgid admin/cgid admin/cgid/secret
-    util_mkdir "$DIR_OWN" $SDIR_MOD  tmp/ocspcache
-    chgrp  $WS_GROUP $LSWS_HOME/admin/tmp $LSWS_HOME/admin/cgid $LSWS_HOME/cgid
-    chmod  g+x $LSWS_HOME/admin/tmp $LSWS_HOME/admin/cgid $LSWS_HOME/cgid
+    util_mkdir "$SDIR_OWN" $SDIR_MOD admin/cgid admin/cgid/secret admin/cgid/conf
+    util_mkdir_new "$DIR_OWN" $SDIR_MOD tmp/ocspcache
+    chgrp  $WS_GROUP $LSWS_HOME/admin/tmp $LSWS_HOME/admin/cgid
+    chmod  g+x $LSWS_HOME/admin/tmp $LSWS_HOME/admin/cgid
     chown  $CONF_OWN $LSWS_HOME/admin/tmp/sess_* 1>/dev/null 2>&1
     chown  $DIR_OWN $LSWS_HOME/cachedata
     chown  $DIR_OWN $LSWS_HOME/autoupdate
@@ -1072,6 +1129,10 @@ installation()
         util_cpdir "$SDIR_OWN" $DOC_MOD Example/html Example/cgi-bin
         util_cp_htaccess "$SDIR_OWN" $DOC_MOD Example/html
     fi
+    util_ccpfile "$SDIR_OWN" $CONF_MOD admin/cgid/conf/root_exec_allow.conf
+
+    # Preserve local worker vault policy on upgrades.
+    util_ccpfile "$CONF_OWN" $CONF_MOD conf/worker_vault.conf
 
     #change conf own as lsadm:nobody permission 750
     chown -R lsadm:$WS_GROUP "$LSWS_HOME/conf/"

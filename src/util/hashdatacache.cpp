@@ -17,16 +17,19 @@
 *****************************************************************************/
 #include "hashdatacache.h"
 
-#include <lsr/ls_fileio.h>
+#include <lsr/ls_odc.h>
+#include <util/gpath.h>
 #include <util/datetime.h>
 #include <util/ni_fio.h>
 #include <util/keydata.h>
 #include <util/pool.h>
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 
 HashDataCache::~HashDataCache()
@@ -108,14 +111,27 @@ void FileStore::updateIdentity(const struct stat *pSt)
 }
 
 
+static int openStoreFile(const char *pPath)
+{
+    uint32_t rule = (*pPath == '/') ? GPath::linkRule()
+                    : (uint32_t)LS_ODC_LINK_ALWAYS;
+    return ls_odc_open_file(pPath, strlen(pPath), rule);
+}
+
+
 int FileStore::isStoreChanged(int gen)
 {
-    // stat() at most once per second of server time.
+    // Check at most once per second of server time, opening the file the
+    // way open() does so a file open() would refuse counts as missing.
     if (DateTime::s_curTime != m_lastCheckTime)
     {
         struct stat st;
         m_lastCheckTime = DateTime::s_curTime;
-        updateIdentity(ls_fio_stat(getDataStoreURI(), &st) == 0 ? &st : NULL);
+        int fd = openStoreFile(getDataStoreURI());
+        int ok = (fd != -1 && fstat(fd, &st) == 0);
+        if (fd != -1)
+            ::close(fd);
+        updateIdentity(ok ? &st : NULL);
     }
     return gen != getGeneration();
 }
@@ -125,30 +141,23 @@ int FileStore::open()
 {
     if (m_pFile == NULL)
     {
-        // The identity is taken before reading, so the data read is never
-        // older than the generation it is tagged with.
+        // The identity comes from the file that is read, so the data is
+        // tagged with the generation of that file.
+        int fd = openStoreFile(getDataStoreURI());
         struct stat st;
-        if (ls_fio_stat(getDataStoreURI(), &st) == -1)
+        if (fd != -1 && fstat(fd, &st) == 0
+            && (m_pFile = fdopen(fd, "r")) != NULL)
         {
-            int err = errno;
-            updateIdentity(NULL);
-            return err;
+            updateIdentity(&st);
+            return 0;
         }
-        updateIdentity(&st);
-        if (S_ISDIR(st.st_mode) || S_ISFIFO(st.st_mode))
-        {
-            updateIdentity(NULL);
-            return EINVAL;
-        }
-        m_pFile = nio_fopen_for_read(getDataStoreURI());
-        if (m_pFile == NULL)
-        {
-            int err = errno;
-            // A failed open must not leave negative cache entries tied to
-            // this identity forever. The next stat/open will revalidate it.
-            updateIdentity(NULL);
-            return err;
-        }
+        int err = errno;
+        if (fd != -1)
+            ::close(fd);
+        // A failed open must not leave negative cache entries tied to an
+        // identity forever. The next stat/open will revalidate it.
+        updateIdentity(NULL);
+        return err;
     }
     return 0;
 }

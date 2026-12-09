@@ -22,6 +22,7 @@
 #include <util/gpointerlist.h>
 #include <util/autostr.h>
 #include <util/pcregex.h>
+#include <sys/types.h>
 #include <inttypes.h>
 
 class AutoBuf;
@@ -199,7 +200,9 @@ public:
     virtual ~CacheManager()
     {}
 
-    virtual int init(const char *pStoreDir) = 0;
+    // With dirfd >= 0, the manager's files are opened in that directory and
+    // must be owned by owner or root; pStoreDir then only names it.
+    virtual int init(const char *pStoreDir, int dirfd, uid_t owner) = 0;
 
     virtual void *getPrivateCacheInfo(const char *pPrivateId, int len,
                                       int force) = 0;

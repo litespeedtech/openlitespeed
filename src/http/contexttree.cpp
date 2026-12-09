@@ -19,6 +19,7 @@
 #include <http/contextnode.h>
 #include <http/httpcontext.h>
 #include <http/contextlist.h>
+#include <util/autostr.h>
 #include <util/pool.h>
 #include <util/stringlist.h>
 
@@ -162,6 +163,27 @@ HttpContext *ContextTree::getContext(const char *pURI, int regex) const
     const HttpContext *pContext = getRootContext();
     pContext = pContext->findMatchContext(pURI);
     return (HttpContext *)pContext;
+}
+
+
+void ContextTree::inheritRewriteState(HttpContext *pContext)
+{
+    pContext->refreshRewriteState();
+    if (pContext == m_pRootContext)
+    {
+        HttpContext *pTop = m_pRootNode->getContext();
+        if (pTop && pTop != pContext)
+            pTop->refreshRewriteState();
+        m_pRootNode->inheritRewriteState();
+        return;
+    }
+    const char *pURI = pContext->getURI();
+    if (!pURI || *pURI != '/')
+        return;
+    AutoStr2 uri(pURI + 1);     //match() edits its argument in place
+    ContextNode *pNode = m_pRootNode->match(uri.buf());
+    if (pNode && pNode->getContext() == pContext)
+        pNode->inheritRewriteState();
 }
 
 

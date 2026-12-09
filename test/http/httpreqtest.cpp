@@ -19,6 +19,7 @@
 
 #include "httpreqtest.h"
 
+#include <http/denieddir.h>
 #include <http/httpdefs.h>
 #include <http/handlertype.h>
 #include <http/httphandler.h>
@@ -26,10 +27,12 @@
 #include <http/httpmethod.h>
 #include <http/httpmime.h>
 #include <http/httpserverconfig.h>
+#include <http/serverprocessconfig.h>
 #include <http/httpvhost.h>
 #include <http/staticfilecachedata.h>
 #include <h2/unpackedheaders.h>
 #include <lshpack/lshpack.h>
+#include <ssi/ssiscript.h>
 #include <log4cxx/logsession.h>
 #include <stdio.h>
 #include "unittest-cpp/UnitTest++.h"
@@ -62,6 +65,27 @@ public:
     int append(const char *pBuf, int size)
     {   return HttpReq::appendTestHeaderData(pBuf, size); }
 };
+
+
+TEST(HttpReqTest_reservedCgiUid)
+{
+    ServerProcessConfig &proc = ServerProcessConfig::getInstance();
+    uid_t saved = proc.getWrkUid();
+    proc.setWrkUid(65533);
+    HttpReqTst req;
+    req.reset(0);
+    req.getFileStat().st_mode = 0644;
+    req.getFileStat().st_uid = 65533;
+    req.getFileStat().st_gid = 65534;
+    uid_t uid;
+    gid_t gid;
+    const AutoStr2 *chroot;
+    CHECK_EQUAL(SC_403, req.getUGidChroot(&uid, &gid, &chroot));
+    req.getFileStat().st_uid = 65534;
+    CHECK_EQUAL(0, req.getUGidChroot(&uid, &gid, &chroot));
+    proc.setWrkUid(saved);
+}
+
 
 class ProxyContextTestHandler : public HttpHandler
 {
@@ -2243,6 +2267,35 @@ SUITE(HttpReqTest)
         CHECK(NULL != req.getHeader("X-End-To-End", 12, len));
     }
 
+    TEST(HttpReqTest_dropFirstUnknownHeaderKeepsRequestLine)
+    {
+        const char request[] =
+            "GET / HTTP/1.1\r\n"
+            "TE: deflate,gzip;q=0.3\r\n"
+            "Connection: TE, close\r\n"
+            "Host: www.example.com\r\n"
+            "User-Agent: Verotel\r\n"
+            "\r\n";
+        const char expected[] =
+            "GET / HTTP/1.1\r\n"
+            "xx:                   \r\n"
+            "xxxxxxxxxx: TE, close\r\n"
+            "Host: www.example.com\r\n"
+            "User-Agent: Verotel\r\n"
+            "\r\n";
+        HttpReqTst req;
+        req.appendLogId("dropFirstUnknownHeaderKeepsRequestLine");
+        req.reset(0);
+        req.setVHost((HttpVHost *)1);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        CHECK_EQUAL(0, req.dropConnectionHeaders());
+        int len;
+        CHECK(NULL == req.getHeader("TE", 2, len));
+        CHECK_EQUAL(std::string(expected),
+                    std::string(req.getOrgReqLine(), req.getHttpHeaderLen()));
+    }
+
     TEST(HttpReqTest_dropConnectionNominatedUnpackedIndexedHeader)
     {
         HttpReqTst req;
@@ -2820,7 +2873,9 @@ SUITE(HttpReqTest)
         StaticFileCacheData data;
         HttpVHost vhost("url-static-cache-redirect-test");
         const char url[] = "/acl-test/secret.txt";
-        vhost.addUrlStaticFileMatch(&data, url, sizeof(url) - 1);
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        vhost.addUrlStaticFileMatch(&data, url, sizeof(url) - 1, st);
 
         const char request[] =
             "GET /acl-test/secret.txt HTTP/1.1\r\n"
@@ -2847,6 +2902,173 @@ SUITE(HttpReqTest)
         req.checkUrlStaicFileCache();
         CHECK(req.getUrlStaticFileData() == NULL);
     }
+
+    TEST(HttpReqTest_urlStaticFileCacheHitRestoresFileStat)
+    {
+        //Declared before the vhost, which drops its reference on destruction.
+        StaticFileCacheData data;
+        HttpVHost vhost("url-static-cache-stat-test");
+        HttpContext *root = vhost.addContext("/", HandlerType::HT_NULL,
+                                             "/srv/www/", NULL, 1);
+        CHECK(root != NULL);
+        const char url[] = "/page.html";
+        struct stat cached;
+        memset(&cached, 0, sizeof(cached));
+        cached.st_mode = S_IFREG | 0644;
+        cached.st_size = 123;
+        vhost.addUrlStaticFileMatch(&data, url, sizeof(url) - 1, cached);
+
+        const char request[] =
+            "GET /page.html HTTP/1.1\r\n"
+            "Host: example.com\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("urlStaticFileCacheHitRestoresFileStat");
+        req.reset(0);
+        CHECK_EQUAL(0, (int)req.getFileStat().st_mode);
+        req.setVHost(&vhost);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+        req.setContext(root);
+        req.checkUrlStaicFileCache();
+        CHECK(req.getUrlStaticFileData() != NULL);
+
+        //Left over from a directory request served earlier.
+        req.getFileStat().st_mode = S_IFDIR | 0755;
+        req.getFileStat().st_size = 4096;
+        CHECK_EQUAL(0, req.processContextPath());
+        CHECK_EQUAL((int)(S_IFREG | 0644), (int)req.getFileStat().st_mode);
+        CHECK_EQUAL(123, (int)req.getFileStat().st_size);
+    }
+
+    TEST(HttpReqTest_railsPathInfoUsesDecodedUriLength)
+    {
+        HttpVHost vhost("rails-path-info-test");
+        HttpContext *app = vhost.addContext("/app/", HandlerType::HT_NULL,
+                                            "/srv/app/public/", NULL, 1);
+        HttpContext *dispatch = vhost.addContext("/app/dispatch.lsapi",
+                                HandlerType::HT_NULL, NULL, NULL, 1);
+        CHECK(app != NULL);
+        CHECK(dispatch != NULL);
+        dispatch->setRailsContext();
+        dispatch->setParent(app);
+
+        const char request[] =
+            "GET /app/a%20b/%41%42%43?x=%20 HTTP/1.1\r\n"
+            "Host: example.com\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("railsPathInfoUsesDecodedUriLength");
+        req.reset(0);
+        req.setVHost(&vhost);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        const char dispatchUri[] = "/app/dispatch.lsapi";
+        CHECK_EQUAL(0, req.internalRedirectURI(dispatchUri,
+                                                sizeof(dispatchUri) - 1));
+        req.setContext(dispatch);
+        req.fixRailsPathInfo();
+
+        const char expected[] = "/a b/ABC";
+        CHECK_EQUAL(4, req.getScriptNameLen());
+        CHECK_EQUAL((int)sizeof(expected) - 1, req.getPathInfoLen());
+        CHECK(memcmp(expected, req.getPathInfo(), sizeof(expected) - 1) == 0);
+    }
+
+    TEST(HttpReqTest_railsPathInfoShortOriginalUri)
+    {
+        HttpVHost vhost("rails-path-info-short-test");
+        HttpContext *app = vhost.addContext("/application/",
+                                            HandlerType::HT_NULL,
+                                            "/srv/app/public/", NULL, 1);
+        HttpContext *dispatch = vhost.addContext(
+                                    "/application/dispatch.lsapi",
+                                    HandlerType::HT_NULL, NULL, NULL, 1);
+        CHECK(app != NULL);
+        CHECK(dispatch != NULL);
+        dispatch->setRailsContext();
+        dispatch->setParent(app);
+
+        const char request[] =
+            "GET /x HTTP/1.1\r\n"
+            "Host: example.com\r\n\r\n";
+        HttpReqTst req;
+        req.appendLogId("railsPathInfoShortOriginalUri");
+        req.reset(0);
+        req.setVHost(&vhost);
+        CHECK_EQUAL(0, req.append(request, sizeof(request) - 1));
+
+        const char dispatchUri[] = "/application/dispatch.lsapi";
+        CHECK_EQUAL(0, req.internalRedirectURI(dispatchUri,
+                                                sizeof(dispatchUri) - 1));
+        req.setContext(dispatch);
+        req.fixRailsPathInfo();
+
+        CHECK_EQUAL(0, req.getPathInfoLen());
+    }
+
+#ifdef __linux__
+    TEST(HttpReqTest_ssiInChrootWithoutProcfs)
+    {
+        char jail[] = "/tmp/ols-ssi-jail-XXXXXX";
+        if (!mkdtemp(jail))
+        {
+            CHECK(false);
+            return;
+        }
+        char page[PATH_MAX];
+        snprintf(page, sizeof(page), "%s/page.shtml", jail);
+        const char contents[] = "hello <!--#echo var=\"DOCUMENT_NAME\" -->\n";
+        CHECK_EQUAL(0, writeTestFile(page, contents));
+
+        //The parent keeps its filesystem namespace and server configuration.
+        pid_t pid = fork();
+        if (pid == 0)
+        {
+            if (chroot(jail) != 0)
+                _exit(errno == EPERM ? 77 : 1);
+            if (chdir("/") != 0 || symlink("/page.shtml", "/current.shtml") != 0)
+                _exit(2);
+            TestHttpMimeScope mimeScope;
+            HttpVHost vh("ssi-jail");
+            vh.setDocRoot("/");
+            vh.getRootContext().initMIME();
+            if (!vh.addContext("/", HandlerType::HT_SSI, "/", NULL, 1))
+                _exit(3);
+            vh.contextInherit();
+            vh.followSymLink(LS_ALWAYS_FOLLOW);
+            HttpServerConfig &conf = HttpServerConfig::getInstance();
+            conf.checkDeniedSymLink(1);
+            if (conf.getDeniedDir()->addDir("/private/*"))
+                _exit(4);
+            for (int restrained = 0; restrained <= 1; ++restrained)
+            {
+                vh.restrained(restrained);
+                const char *pages[] = { "/page.shtml", "/current.shtml" };
+                for (const char *uri : pages)
+                {
+                    int fd = -1;
+                    if (processStaticPathFd(vh, uri, &fd) || fd == -1)
+                        _exit(5);
+                    SsiScript script;
+                    int ret = script.parse(NULL, fd, uri);
+                    close(fd);
+                    if (ret != (int)sizeof(contents) - 1)
+                        _exit(6);
+                }
+            }
+            if (conf.getDeniedDir()->addDir("/*")
+                || processStaticPath(vh, "/page.shtml") != SC_403)
+                _exit(7);
+            _exit(0);
+        }
+        int status = 0;
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+        if (WIFEXITED(status) && WEXITSTATUS(status) != 77)
+            CHECK_EQUAL(0, WEXITSTATUS(status));
+        unlink(page);
+        snprintf(page, sizeof(page), "%s/current.shtml", jail);
+        unlink(page);
+        rmdir(jail);
+    }
+#endif
 
     TEST(HttpReqTest_checkSymlinksHiddenByAutoContext)
     {
@@ -2899,6 +3121,10 @@ SUITE(HttpReqTest)
         CHECK_EQUAL(0, writeTestFile(path, "vhost private\n"));
         snprintf(path, sizeof(path), "%s/vh-link", root);
         CHECK_EQUAL(0, symlink(vhPrivate, path));
+        snprintf(path, sizeof(path), "%s/vh-relative", root);
+        CHECK_EQUAL(0, symlink("../vh-private", path));
+        snprintf(path, sizeof(path), "%s/escape-relative", root);
+        CHECK_EQUAL(0, symlink("../../vh-escape", path));
         snprintf(path, sizeof(path), "%s/marker", prefixOutside);
         CHECK_EQUAL(0, writeTestFile(path, "prefix outside\n"));
         snprintf(path, sizeof(path), "%s/prefix-link", root);
@@ -2965,6 +3191,8 @@ SUITE(HttpReqTest)
         CHECK_EQUAL(SC_403, processStaticPath(vhost, "/direct"));
         CHECK_EQUAL(0, processStaticPath(vhost, "/vh-link/marker"));
         CHECK_EQUAL(0, processStaticPath(vhost, "/vh-link/marker"));
+        CHECK_EQUAL(0, processStaticPath(vhost, "/vh-relative/marker"));
+        CHECK_EQUAL(SC_403, processStaticPath(vhost, "/escape-relative/marker"));
         CHECK_EQUAL(SC_403, processStaticPath(vhost, "/prefix-link/marker"));
         CHECK_EQUAL(0, processStaticPath(vhost, "/inside-link/marker"));
         CHECK_EQUAL(0, processStaticPath(vhost, "/inside-absolute/marker"));
@@ -2996,6 +3224,10 @@ SUITE(HttpReqTest)
         snprintf(path, sizeof(path), "%s/link", root);
         unlink(path);
         snprintf(path, sizeof(path), "%s/vh-link", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/vh-relative", root);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/escape-relative", root);
         unlink(path);
         snprintf(path, sizeof(path), "%s/prefix-link", root);
         unlink(path);

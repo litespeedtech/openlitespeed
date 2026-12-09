@@ -26,6 +26,7 @@
 #include <sslpp/sslcertcomp.h>
 
 #include <log4cxx/logger.h>
+#include <util/autobuf.h>
 #include <util/stringtool.h>
 
 #include <assert.h>
@@ -517,7 +518,15 @@ int SslContext::configOptions(SslContextConfig *pConfig)
 #endif
 
     if (pConfig->m_iClientVerify)
+    {
         setClientVerify(pConfig->m_iClientVerify, pConfig->m_iVerifyDepth);
+        if (setClientVerifyIdContext(pConfig) != LS_OK)
+        {
+            LS_ERROR("[SSL:%p] Failed to set session id context for client"
+                     " verification.", this);
+            return LS_FAIL;
+        }
+    }
 
     return LS_OK;
 }
@@ -571,6 +580,36 @@ void SslContext::setUseStrongDH(int use)
 int SslContext::setSessionIdContext(unsigned char *sid, unsigned int len)
 {
     return SSL_CTX_set_session_id_context(m_pCtx , sid, len);
+}
+
+
+/*
+ * A session may only be resumed by a context with the same session id
+ * context. Derive it from the certificate together with the client
+ * verification mode, depth and CA locations, so a session established
+ * under a different client verification policy is not resumed here.
+ */
+int SslContext::setClientVerifyIdContext(SslContextConfig *pConfig)
+{
+    AutoBuf buf(256);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digestLen = 0;
+    X509 *pCert = SSL_CTX_get0_certificate(m_pCtx);
+    if (pCert && X509_digest(pCert, EVP_sha1(), digest, &digestLen) == 1)
+        buf.append((const char *)digest, digestLen);
+
+    int mode = SSL_CTX_get_verify_mode(m_pCtx);
+    int depth = SSL_CTX_get_verify_depth(m_pCtx);
+    buf.append((const char *)&mode, sizeof(mode));
+    buf.append((const char *)&depth, sizeof(depth));
+    if (pConfig->m_sCAFile.c_str())
+        buf.append(pConfig->m_sCAFile.c_str());
+    buf.append('\0');
+    if (pConfig->m_sCAPath.c_str())
+        buf.append(pConfig->m_sCAPath.c_str());
+    buf.append('\0');
+
+    return SslUtil::digestIdContext(m_pCtx, buf.begin(), buf.size());
 }
 
 

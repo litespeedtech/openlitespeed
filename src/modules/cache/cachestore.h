@@ -24,6 +24,8 @@
 #include <util/gpointerlist.h>
 #include <util/autostr.h>
 #include <inttypes.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include "cachemanager.h"
 
 #define MAX_STALE_AGE 600
@@ -42,7 +44,7 @@ public:
 
     int reset();
 
-    int initManager();
+    int initManager(int dirfd = -1, uid_t owner = 0);
 
     virtual int clearStrage() = 0;
 
@@ -87,6 +89,23 @@ public:
         return m_sRoot;
     }
 
+    // Takes ownership of fd, the opened storage root. The file operations
+    // below work relative to it and fail with EBADF without it.
+    void setRootFd(int fd);
+
+    // File operations on a full path built from the storage root, such as
+    // one from getCacheDirPath(), done one directory at a time below the
+    // root fd. A link found in place of a store directory is removed (and
+    // the directory made again when creating). A link at the last name is
+    // not followed: statFile() and openFile() remove it, and openFile()
+    // then creates the file when asked to.
+    int statFile(const char *pPath, struct stat *pSt);
+    int openFile(const char *pPath, int flags, mode_t mode = 0);
+    int unlinkFile(const char *pPath);
+    int makeDir(const char *pPath, mode_t mode);
+    int removeDir(const char *pPath);
+    int renameFile(const char *pFrom, const char *pTo);
+
 
     int addToHash(CacheEntry *pEntry);
     void addToDirtyList(CacheEntry *pEntry, const char *reason);
@@ -118,6 +137,8 @@ public:
     virtual void removeEntryByHash(const unsigned char * pKey, int keyLen) = 0;
 
 protected:
+    const char *relPath(const char *pPath) const;
+
     virtual int renameDiskEntry(CacheEntry *pEntry, char *pFrom, size_t maxFrom,
                                 const char *pFromSuffix, const char *pToSuffix, int validate) = 0;
 
@@ -129,6 +150,7 @@ private:
 
     TPointerList< CacheEntry >       m_dirtyList;
     CacheManager                    *m_pManager;
+    int                              m_iRootFd;
 
 
     AutoStr2  m_sRoot;

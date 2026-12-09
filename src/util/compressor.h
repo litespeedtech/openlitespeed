@@ -64,10 +64,18 @@ public:
     virtual int processFile(int type, const char *pFileName,
                     const char *pCompressFileName);
 
+    // Reads srcFd from its offset to EOF into dstFd, an empty file opened
+    // read-write. Neither fd is closed.
+    int processFd(int type, int srcFd, int dstFd);
+
     int compressFile(const char *pFileName, const char *pCompressFileName)
     {   return processFile(COMPRESSOR_COMPRESS, pFileName, pCompressFileName);       }
     int decompressFile(const char *pFileName, const char *pDecompressFileName)
     {   return processFile(COMPRESSOR_DECOMPRESS, pFileName, pDecompressFileName);       }
+    int compressFd(int srcFd, int dstFd)
+    {   return processFd(COMPRESSOR_COMPRESS, srcFd, dstFd);       }
+    int decompressFd(int srcFd, int dstFd)
+    {   return processFd(COMPRESSOR_DECOMPRESS, srcFd, dstFd);     }
     int isStreamStarted() const {   return m_iStreamStarted;     }
 
 

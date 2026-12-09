@@ -760,7 +760,7 @@ public:
     }
     const char *getUnknownHeaderByIndex(int idx, int &keyLen,
                                         const char *&pValue, int &valLen) const;
-    char isCfRealIpSet() const          {   return m_iCfRealIpHeader;   }
+    short isCfRealIpSet() const         {   return m_iCfRealIpHeader;   }
     const char *getCfRealIpHeader(char *name, int &len);
 
     void setCrypto(HioCrypto *p)        {    m_pCrypto = p;         }

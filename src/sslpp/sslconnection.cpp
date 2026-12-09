@@ -639,16 +639,20 @@ int SslConnection::getEnv(HioCrypto::ENV id, char *&pValue, int bufLen)
             unsigned int idLen;
             const unsigned char *pId;
             pId = SSL_SESSION_get_id(pSession, &idLen);
-            ret = idLen * 2;
-            if (ret > bufLen)
-                ret = bufLen;
-            StringTool::hexEncode((char *)pId, ret / 2, pValue);
+            if ((int)idLen * 2 + 1 > bufLen)
+                break;
+            ret = StringTool::hexEncode((char *)pId, idLen, pValue);
         }
         break;
     case CLIENT_CERT:
         pClientCert = getPeerCertificate();
         if (pClientCert)
+        {
             ret = SslCert::PEMWriteCert(pClientCert, pValue, bufLen);
+            if (ret > bufLen)
+                ret = 0;
+            X509_free(pClientCert);
+        }
         break;
     case CIPHER:
         pValue = (char *)SSL_get_cipher_name(m_ssl);
@@ -658,10 +662,14 @@ int SslConnection::getEnv(HioCrypto::ENV id, char *&pValue, int bufLen)
     case CIPHER_ALGKEYSIZE:
         pCipher = getCurrentCipher();
         keysize = SSL_CIPHER_get_bits((SSL_CIPHER *)pCipher, &algkeysize);
+        if (bufLen <= 0)
+            break;
         if (id == CIPHER_USEKEYSIZE)
-            ret = snprintf(pValue, 20, "%d", keysize);
+            ret = snprintf(pValue, bufLen, "%d", keysize);
         else //LSI_VAR_SSL_CIPHER_ALGKEYSIZE
-            ret = snprintf(pValue, 20, "%d", algkeysize);
+            ret = snprintf(pValue, bufLen, "%d", algkeysize);
+        if (ret < 0 || ret >= bufLen)
+            ret = 0;
         break;
     default:
         break;
@@ -672,7 +680,16 @@ int SslConnection::getEnv(HioCrypto::ENV id, char *&pValue, int bufLen)
 
 bool SslConnection::verifyContext(SslContext *ctx)
 {
-    return SSL_get_SSL_CTX(m_ssl) == ctx->get();
+    if (SSL_get_SSL_CTX(m_ssl) != ctx->get())
+        return false;
+    if (SSL_CTX_get_verify_mode(ctx->get()) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
+    {
+        X509 *pCert = SSL_get_peer_certificate(m_ssl);
+        if (!pCert)
+            return false;
+        X509_free(pCert);
+    }
+    return true;
 }
 
 

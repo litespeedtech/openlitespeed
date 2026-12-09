@@ -17,13 +17,13 @@
 *****************************************************************************/
 #include <util/emailsender.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <lsr/ls_strtool.h>
 #include <lsdef.h>
 
 EmailSender::EmailSender()
@@ -34,45 +34,59 @@ EmailSender::~EmailSender()
 }
 
 
-static int callShell(const char *command)
+static int waitChild(pid_t pid)
 {
-    int pid;
+    int status;
+    while (waitpid(pid, &status, 0) == -1)
+    {
+        if (errno != EINTR)
+            return LS_FAIL;
+    }
+    return status;
+}
 
-    if (command == NULL)
-        return 1;
-    pid = fork();
+
+static int runMailCmd(const char *pMailCmd, char *const argv[],
+                      const char *pFileName)
+{
+    static char *const s_env[] =
+    {
+        (char *)"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        NULL
+    };
+    pid_t pid = fork();
     if (pid == -1)
         return LS_FAIL;
     if (pid == 0)
     {
-        char *argv[4];
-        argv[0] = (char *)"sh";
-        argv[1] = (char *)"-c";
-        argv[2] = (char *)command;
-        argv[3] = 0;
-        execve("/bin/sh", argv, NULL);
-        exit(0);
+        int fd = open(pFileName, O_RDONLY);
+        if (fd == -1)
+            _exit(1);
+        if (fd != STDIN_FILENO)
+        {
+            dup2(fd, STDIN_FILENO);
+            close(fd);
+        }
+        execve(pMailCmd, argv, s_env);
+        _exit(127);
     }
-    //return 0;
+    return waitChild(pid);
+}
 
-    int status;
-    //cout << "waiting pid:" << pid << endl;
-    do
+
+static void replaceCtrlChars(char *p)
+{
+    for (; *p; ++p)
     {
-        if (waitpid(pid, &status, 0) == -1)
-        {
-            //cout << "waitpid() return -1, errno = " << errno << endl;
-            if (errno != EINTR)
-                return LS_FAIL;
-        }
-        else
-        {
-            //cout << "status = " << status << endl;
-            return status;
-        }
+        if ((unsigned char)*p < 0x20 || *p == 0x7f)
+            *p = ' ';
     }
-    while (1);
+}
 
+
+static int isAddrSep(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == ',' || ch == '\r' || ch == '\n';
 }
 
 
@@ -95,32 +109,82 @@ int EmailSender::sendFile(const char *pSubject, const char *to,
                           const char *pFileName, const char *cc ,
                           const char *bcc)
 {
-    static const char *pMailCmds[5] =
+    static const char *pMailCmds[] =
     {
-        "/usr/bin/mailx", "/bin/mailx", "/usr/bin/mail",
-        "/bin/mail", "mailx"
+        "/usr/bin/mailx", "/bin/mailx", "/usr/bin/mail", "/bin/mail",
+        "/usr/local/bin/mailx", "/usr/local/bin/mail"
     };
-    char achCmd[2048];
+    static const int nMailCmds = sizeof(pMailCmds) / sizeof(pMailCmds[0]);
     if ((!pSubject) || (!to) || (!pFileName))
     {
         errno = EINVAL;
         return LS_FAIL;
     }
-    const char *pMailCmd;
-    int i;
-    for (i = 0; i < 4; ++i)
+    const char *pMailCmd = pMailCmds[0];
+    for (int i = 0; i < nMailCmds; ++i)
     {
         if (access(pMailCmds[i], X_OK) == 0)
+        {
+            pMailCmd = pMailCmds[i];
             break;
+        }
     }
-    pMailCmd = pMailCmds[i];
-    if (cc == NULL)
-        cc = "";
-    if (bcc == NULL)
-        bcc = "";
-    ls_snprintf(achCmd, sizeof(achCmd),
-                "%s -b '%s' -c '%s' -s '%s' %s < %s",
-                pMailCmd, bcc, cc, pSubject, to, pFileName);
-    return callShell(achCmd);
+
+    int toLen = strlen(to);
+    int maxArgs = 8 + toLen / 2 + 1;
+    char *pSubjectCopy = strdup(pSubject);
+    char *pToCopy = strdup(to);
+    char **argv = (char **)malloc(maxArgs * sizeof(char *));
+    if (!pSubjectCopy || !pToCopy || !argv)
+    {
+        free(pSubjectCopy);
+        free(pToCopy);
+        free(argv);
+        return LS_FAIL;
+    }
+    replaceCtrlChars(pSubjectCopy);
+
+    char **pArg = argv;
+    *pArg++ = (char *)pMailCmd;
+    if (bcc && *bcc)
+    {
+        *pArg++ = (char *)"-b";
+        *pArg++ = (char *)bcc;
+    }
+    if (cc && *cc)
+    {
+        *pArg++ = (char *)"-c";
+        *pArg++ = (char *)cc;
+    }
+    *pArg++ = (char *)"-s";
+    *pArg++ = pSubjectCopy;
+
+    char **pFirstAddr = pArg;
+    char *p = pToCopy;
+    char *pEnd = pToCopy + toLen;
+    while (p < pEnd)
+    {
+        while (p < pEnd && isAddrSep(*p))
+            *p++ = 0;
+        if (p >= pEnd)
+            break;
+        *pArg++ = p;
+        while (p < pEnd && !isAddrSep(*p))
+            ++p;
+    }
+    *pArg = NULL;
+
+    int ret;
+    if (pArg == pFirstAddr)
+    {
+        errno = EINVAL;
+        ret = LS_FAIL;
+    }
+    else
+        ret = runMailCmd(pMailCmd, argv, pFileName);
+    free(argv);
+    free(pToCopy);
+    free(pSubjectCopy);
+    return ret;
 }
 

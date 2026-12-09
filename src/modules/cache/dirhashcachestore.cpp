@@ -77,7 +77,7 @@ int DirHashCacheStore::isEntryExist(const CacheHash &hash, const char *pSuffix,
         lstrncpy(&achBuf[n], pSuffix, sizeof(achBuf) - n);
     if (!pStat)
         pStat = &st;
-    if (nio_stat(achBuf, pStat) == 0)
+    if (statFile(achBuf, pStat) == 0)
         return 1;
     return 0;
 }
@@ -200,11 +200,11 @@ CacheEntry *DirHashCacheStore::getCacheEntry(CacheHash &hash,
             pathLen = buildCacheLocation(achBuf, 4096, hash.getKey(),
                                          is_private);
 
-        fd = ::open(achBuf, O_RDONLY | O_NONBLOCK);
+        fd = openFile(achBuf, O_RDONLY | O_NONBLOCK);
         if (fd == -1)
         {
             lstrncpy(&achBuf[pathLen], ".S", sizeof(achBuf) - pathLen);
-            fd = ::open(achBuf, O_RDONLY | O_NONBLOCK);
+            fd = openFile(achBuf, O_RDONLY | O_NONBLOCK);
             achBuf[pathLen] = 0;
             if (fd == -1)
             {
@@ -377,77 +377,26 @@ private:
 };
 
 
-static int createMissingPath(char *pPath, char *pPathEnd, int isPrivate)
-{
-    struct stat st;
-    pPathEnd[-2] = 0;
-    if ((nio_stat(pPath, &st) == -1) && (errno == ENOENT))
-    {
-        pPathEnd[-4] = 0;
-        if ((nio_stat(pPath, &st) == -1) && (errno == ENOENT))
-        {
-            if (isPrivate)
-            {
-                pPathEnd[-6] = 0;
-                if ((nio_stat(pPath, &st) == -1) && (errno == ENOENT))
-                {
-                    if ((mkdir(pPath, 0770) == -1) && (errno != EEXIST))
-                        return -1;
-                }
-                pPathEnd[-6] = '/';
-            }
-            if ((mkdir(pPath, 0770) == -1) && (errno != EEXIST))
-                return -1;
-        }
-        pPathEnd[-4] = '/';
-        if (mkdir(pPath, 0770) == -1)
-            return -1;
-    }
-    pPathEnd[-2] = '/';
-    if (mkdir(pPath, 0770) == -1)
-        return -1;
-    return 0;
-
-}
-
-
-
 int DirHashCacheStore::createCacheFile(const CacheHash *pHash, bool is_private)
 {
     char achBuf[4096];
-    char *pPathEnd;
     int n = buildCacheLocation(achBuf, 4096, pHash->getKey(), is_private);
     struct stat st;
     TempUmask tumsk(0007);
 
     setLastError(0);
     lstrncpy(&achBuf[n], ".tmp", sizeof(achBuf) - n);
-    if (nio_stat(achBuf, &st) == 0)
+    if (statFile(achBuf, &st) == 0)
     {
         //in progress
         if (DateTime::s_curTime - st.st_mtime > 120)
-            unlink(achBuf);
+            unlinkFile(achBuf);
         else
             return -1;
     }
 
-    pPathEnd = &achBuf[n - 2 * HASH_KEY_LEN - 1];
-    *pPathEnd = 0;
-
-    if ((nio_stat(achBuf, &st) == -1) && (errno == ENOENT))
-    {
-        if (createMissingPath(achBuf, pPathEnd, is_private) == -1)
-        {
-            setLastError(errno);
-            return -1;
-        }
-    }
-    *pPathEnd = '/';
-
-    int fd = ::open(achBuf, O_RDWR | O_CREAT | O_TRUNC | O_EXCL, 0660);
-    if (fd != -1)
-        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-    else
+    int fd = openFile(achBuf, O_RDWR | O_CREAT | O_TRUNC | O_EXCL, 0660);
+    if (fd == -1)
         setLastError(errno);
     //LS_INFO( "createCacheEntry(), open fd: %d", fd ));
     return fd;
@@ -520,12 +469,12 @@ void DirHashCacheStore::cancelEntry(CacheEntry *pEntry, int remove)
             struct stat stFd;
             struct stat stDir;
             if ((fstat(pEntry->getFdStore(), &stFd) != 0) ||
-                (nio_stat(achBuf, &stDir) != 0) ||
+                (statFile(achBuf, &stDir) != 0) ||
                 (stFd.st_ino != stDir.st_ino))    //tmp has been modified by someone else
                 remove = 0;
         }
         if (remove)
-            unlink(achBuf);
+            unlinkFile(achBuf);
     }
     close(pEntry->getFdStore());
     pEntry->setFdStore(-1);
@@ -586,7 +535,7 @@ void DirHashCacheStore::removePermEntry(CacheEntry *pEntry)
     char achBuf[4096];
     buildCacheLocation(achBuf, 4096, pEntry->getHashKey().getKey(),
                        pEntry->isPrivate());
-    unlink(achBuf);
+    unlinkFile(achBuf);
 }
 
 void DirHashCacheStore::getEntryFilePath(CacheEntry *pEntry, char *pPath, int &len)
@@ -622,17 +571,17 @@ int DirHashCacheStore::isChanged(CacheEntry *pEntry, const char *pPath,
     pE->m_lastCheck = DateTime::s_curTime;
 
     struct stat st;
-    int ret = nio_stat(pPath, &st);
+    int ret = statFile(pPath, &st);
     if (ret == -1)
     {
         lstrncpy((char *)pPath + len, ".S", max_len - len);
-        ret = nio_stat(pPath, &st);
+        ret = statFile(pPath, &st);
         *((char *)pPath + len) = 0;
         if (ret == -1)
             return 1;
         pEntry->setStale(1);
         lstrncpy((char *)pPath + len, ".tmp", max_len - len);
-        ret = nio_stat(pPath, &st);
+        ret = statFile(pPath, &st);
         *((char *)pPath + len) = 0;
         pEntry->setUpdating(ret == 0);
 
@@ -672,22 +621,22 @@ int DirHashCacheStore::renameDiskEntry(CacheEntry *pEntry, char *pFrom,
     {
         if (fstat(fd, &stFromFd) == -1)
             return -2;
-        if (nio_stat(pFrom, &stFromDir) == -1)
+        if (statFile(pFrom, &stFromDir) == -1)
             return -2;
         if (stFromFd.st_ino !=
             stFromDir.st_ino)    //tmp has been modified by someone else
             return -2;
     }
     if ((validate & DHCS_DEST_CHECK)
-        && (stat(achTo, &stTo) != -1))        // old
+        && (statFile(achTo, &stTo) != -1))        // old
     {
         if (!(validate & DHCS_SOURCE_MATCH) || stFromFd.st_mtime >= stTo.st_mtime)
-            unlink(achTo);
+            unlinkFile(achTo);
         else
             return -3;
     }
 
-    if (rename(pFrom, achTo) == -1)
+    if (renameFile(pFrom, achTo) == -1)
         return -1;
     return 0;
 
@@ -758,7 +707,7 @@ int DirHashCacheStore::publish(CacheEntry *pEntry)
     int len = strlen(achTmp);
     achTmp[len - 3] = 'S';
     achTmp[len - 2] = 0;
-    unlink(achTmp);
+    unlinkFile(achTmp);
     achTmp[len - 4] = 0;
     if (pEntry->isDirty())
     {
@@ -778,18 +727,18 @@ void DirHashCacheStore::removeEntryByHash(const unsigned char *pKey, int isPriva
     pathEnd = &achBuf[0] + buildCacheLocation(achBuf, 4096, pKey, isPrivate);
 
     g_api->log(NULL, LSI_LOG_DEBUG, "[CACHE] remove cache object [%s].\n", achBuf);
-    unlink(achBuf);
+    unlinkFile(achBuf);
 
     pathEnd -= 2 * HASH_KEY_LEN + 1;
     assert(*pathEnd == '/');
 
     *pathEnd = 0;
-    if (rmdir(achBuf) == 0)
+    if (removeDir(achBuf) == 0)
     {
         pathEnd -= 2;
         assert(*pathEnd == '/');
         *pathEnd = 0;
-        rmdir(achBuf);
+        removeDir(achBuf);
     }
 }
 
@@ -803,5 +752,5 @@ void DirHashCacheStore::removeDeadEntry(CacheEntry *pEntry,
     if (!achBuf[0])
         buildCacheLocation(achBuf, 4096, hash.getKey(), pEntry->isPrivate());
     delete pEntry;
-    unlink(achBuf);
+    unlinkFile(achBuf);
 }

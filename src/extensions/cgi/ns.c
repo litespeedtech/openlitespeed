@@ -9,7 +9,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <lsr/ls_fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
@@ -1598,7 +1598,6 @@ struct mount_attr
                                            unlinking file.  */
 #define AT_SYMLINK_FOLLOW       0x400   /* Follow symbolic links.  */
 #define AT_NO_AUTOMOUNT         0x800   /* Suppress terminal automount traversal */
-#define AT_EMPTY_PATH           0x1000  /* Allow empty relative pathname */
 #endif
 
 
@@ -3108,7 +3107,7 @@ static int do_ns(lscgid_t *pCGI, SetupOp *setupOp, int persisted)
     /* Validate in the completed mount namespace before persist_ns_done()
      * reports success to the parent. */
     if (!rc && !persisted)
-        rc = check_root_exec_path(pCGI);
+        rc = check_root_exec_path(pCGI, !s_not_lscgid);
 
     rc = persist_ns_done(pCGI, persisted, rc, parent_pid, 
                          persist_sibling_child, persist_sibling_rc);

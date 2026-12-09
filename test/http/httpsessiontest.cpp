@@ -566,4 +566,27 @@ TEST(HttpSessionTest_trustForwardedSchemeFromTrustedPeers)
     }
 }
 
+class ReadInterestTestStream : public RangeHeadTestStream
+{
+public:
+    int suspendReads;
+
+    ReadInterestTestStream() : suspendReads(0) {}
+    void suspendRead() { ++suspendReads; }
+};
+
+TEST(HttpSessionTest_completeStateDropsReadInterest)
+{
+    ReadInterestTestStream stream;
+    HttpSession session;
+    session.attachStream(&stream);
+    stream.setFlag(HIO_FLAG_WANT_READ, 1);
+    session.setState(HSS_COMPLETE);
+
+    CHECK_EQUAL(0, session.onReadEx());
+    CHECK_EQUAL(0u, stream.getFlag(HIO_FLAG_WANT_READ));
+    CHECK_EQUAL(1, stream.suspendReads);
+    CHECK_EQUAL(HSS_COMPLETE, session.getState());
+}
+
 #endif
